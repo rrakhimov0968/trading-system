@@ -116,20 +116,12 @@ class TestDatabaseManager:
         assert db.config == test_config_with_db
         assert db.db_config == test_config_with_db.database
     
-    def test_init_without_config(self):
-        """Test database manager initialization without config (uses in-memory)."""
-        # Create a config without database
-        from config.settings import AppConfig, TradingMode, LogLevel, AlpacaConfig, DataProviderConfig
-        from unittest.mock import Mock
-        
-        mock_app_config = Mock(spec=AppConfig)
-        mock_app_config.database = None
-        
-        # Initialize with explicit config to avoid environment variable issues
-        db = DatabaseManager(config=mock_app_config)
-        assert db.db_config is None
-        assert ":memory:" in str(db.engine.url) or "memory" in str(db.engine.url)
-    
+    def test_init_without_database_config_uses_environment(self, mock_config, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
+        mock_config.database = None
+        db = DatabaseManager(config=mock_config)
+        assert str(db.engine.url) == "sqlite:///:memory:"
+
     def test_generate_correlation_id(self, db_manager):
         """Test correlation ID generation."""
         corr_id = db_manager.generate_correlation_id()

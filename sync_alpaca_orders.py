@@ -285,8 +285,11 @@ def sync_alpaca_orders_to_db(
                         
                         # Update executed status if order is filled
                         order_status = order.status.value if hasattr(order.status, 'value') else str(order.status)
-                        if order_status in ['filled', 'partially_filled'] and not existing_trade.executed:
-                            existing_trade.executed = True
+                        filled_qty = float(order.filled_qty or 0)
+                        confirmed = bool(filled_qty > 0 and getattr(order, "filled_avg_price", None))
+                        if existing_trade.executed != confirmed or (confirmed and existing_trade.qty != filled_qty):
+                            existing_trade.executed = confirmed
+                            existing_trade.qty = filled_qty if confirmed else None
                             needs_update = True
                         
                         if needs_update:
@@ -316,8 +319,6 @@ def sync_alpaca_orders_to_db(
                     fill_price = None
                     if hasattr(order, 'filled_avg_price') and order.filled_avg_price:
                         fill_price = float(order.filled_avg_price)
-                    elif hasattr(order, 'limit_price') and order.limit_price:
-                        fill_price = float(order.limit_price)
                     
                     # Determine if executed
                     order_status_str = None
@@ -326,7 +327,8 @@ def sync_alpaca_orders_to_db(
                             order_status_str = str(order.status.value).lower()
                         else:
                             order_status_str = str(order.status).lower()
-                    executed = order_status_str in ['filled', 'partially_filled'] if order_status_str else False
+                    filled_qty = float(order.filled_qty or 0)
+                    executed = bool(fill_price and filled_qty > 0)
                     
                     # Create a minimal signal for logging
                     # We'll use "SYNCED" as strategy name to indicate this was synced from Alpaca
@@ -335,8 +337,8 @@ def sync_alpaca_orders_to_db(
                         action=action,
                         strategy_name="SYNCED_FROM_ALPACA",  # Mark as synced
                         confidence=0.5,  # Default confidence
-                        price=fill_price or float(order.limit_price) if hasattr(order, 'limit_price') and order.limit_price else 0.0,
-                        qty=int(order.qty),
+                        price=fill_price or float(getattr(order, 'limit_price', None) or 0),
+                        qty=filled_qty if executed else None,
                         timestamp=order.created_at if hasattr(order, 'created_at') else datetime.now()
                     )
                     
@@ -349,6 +351,8 @@ def sync_alpaca_orders_to_db(
                         signal=signal,
                         order_id=order_id_str,
                         executed=executed,
+                        filled_qty=filled_qty,
+                        order_status=order_status_str,
                         execution_time=order.filled_at if hasattr(order, 'filled_at') and order.filled_at else datetime.now(),
                         fill_price=fill_price
                     )

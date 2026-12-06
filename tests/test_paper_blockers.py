@@ -13,13 +13,17 @@ import pytest
 import pytz
 
 from agents.audit_agent import AuditAgent
-from agents.data_agent import DataAgent
+from agents.data_agent import DataAgent, alpaca_request_window
 from agents.execution_agent import ExecutionAgent
+from agents.risk_agent import RiskAgent
 from config.settings import AlpacaConfig, AppConfig, DatabaseConfig, LLMConfig, LogLevel, TradingMode
 from core import market_hours
+from core.equity_log import record_equity
 from core.order_tracker import OrderTracker
 from core.position_manager import PositionManager
 from models.market_data import Bar, MarketData
+from models.signal import SignalAction, TradingSignal
+from utils.exceptions import RiskCheckError
 
 ET = pytz.timezone("US/Eastern")
 
@@ -222,9 +226,13 @@ def _position_manager(execution_agent) -> PositionManager:
 
 
 def test_strategy_exit_sells_after_releasing_the_stop():
-    execution = Mock()
+    execution = _execution_agent(open_orders_sequence=[[]], positions=[])
+    execution.config = _config()
+    execution.client.get_clock.return_value.is_open = True
+    execution.release_for_exit = Mock()
+    execution.process = Mock()
     execution.release_for_exit.return_value = 15.0
-    execution.process.return_value = {"order_id": "exit-1"}
+    execution.process.return_value = {"order_id": "exit-1", "status": "new", "filled_qty": 0}
 
     assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
 
@@ -234,7 +242,11 @@ def test_strategy_exit_sells_after_releasing_the_stop():
 
 
 def test_strategy_exit_reports_failure_when_the_stop_cannot_be_released():
-    execution = Mock()
+    execution = _execution_agent(open_orders_sequence=[[]], positions=[])
+    execution.config = _config()
+    execution.client.get_clock.return_value.is_open = True
+    execution.release_for_exit = Mock()
+    execution.process = Mock()
     execution.release_for_exit.return_value = None
 
     assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is False
@@ -242,9 +254,13 @@ def test_strategy_exit_reports_failure_when_the_stop_cannot_be_released():
 
 
 def test_strategy_exit_never_sells_more_than_the_broker_reports():
-    execution = Mock()
+    execution = _execution_agent(open_orders_sequence=[[]], positions=[])
+    execution.config = _config()
+    execution.client.get_clock.return_value.is_open = True
+    execution.release_for_exit = Mock()
+    execution.process = Mock()
     execution.release_for_exit.return_value = 4.0
-    execution.process.return_value = {"order_id": "exit-1"}
+    execution.process.return_value = {"order_id": "exit-1", "status": "new", "filled_qty": 0}
 
     assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
     assert execution.process.call_args.args[0]["quantity"] == 4.0
@@ -256,3 +272,104 @@ def test_strategy_exit_sends_nothing_when_the_position_is_already_closed():
 
     assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
     execution.process.assert_not_called()
+
+
+# --- Data requests and the risk gate --------------------------------------
+
+def test_alpaca_window_ends_before_the_recent_sip_cutoff():
+    now = datetime(2026, 12, 7, 14, 45, tzinfo=pytz.UTC)
+    start, end = alpaca_request_window(None, now, now=now)
+    assert end == now - timedelta(minutes=16)
+    assert start == end - timedelta(days=365)
+
+    historical_end = now - timedelta(days=10)
+    _, end = alpaca_request_window(None, historical_end, now=now)
+    assert end == historical_end
+
+
+def test_a_naive_end_is_not_labelled_utc():
+    """datetime.now() is local wall time. Labelling it UTC is what hid the SIP 403."""
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=pytz.UTC)
+    naive = datetime(2026, 12, 7, 9, 45)
+    _, end = alpaca_request_window(None, naive, now=now)
+    if datetime.now().astimezone().utcoffset() != timedelta(0):
+        assert end != pytz.UTC.localize(naive)
+
+
+def _signal(symbol, action, confidence=0.8, price=100.0):
+    return TradingSignal(
+        symbol=symbol, action=action, strategy_name="MeanReversion",
+        confidence=confidence, timestamp=datetime.now(), price=price,
+    )
+
+
+def test_a_sell_is_approved_when_the_session_loss_blocks_buys():
+    agent = RiskAgent(config=_config())
+    agent._account_balance = 100_000.0
+    agent._enforce_session_loss = True
+    buy = _signal("AAPL", SignalAction.BUY)
+    sell = _signal("MSFT", SignalAction.SELL, confidence=0.01)
+
+    with patch("core.session_risk.buys_blocked", return_value=(True, "Session loss 6.00% has reached the 5.00% daily limit")):
+        approved = agent.process([buy, sell])
+
+    assert [s.symbol for s in approved] == ["MSFT"]
+    assert approved[0].qty is None
+    assert buy.approved is False
+
+
+def test_gross_exposure_cap_counts_positions_with_an_exit_in_flight():
+    agent = RiskAgent(config=_config())
+    agent._account_balance = 100_000.0
+    agent.max_risk_per_trade = 0.04
+    agent.max_gross_exposure = 1.0
+    agent._execution_agent = Mock()
+    agent._execution_agent.get_positions.return_value = [
+        SimpleNamespace(symbol="SPY", market_value="90000")
+    ]
+    agent._execution_agent.get_open_orders.return_value = []
+
+    with pytest.raises(RiskCheckError, match="gross exposure"):
+        agent.calculate_position_sizing(_signal("AAPL", SignalAction.BUY), num_symbols=2)
+
+    agent._execution_agent.get_open_orders.return_value = [
+        SimpleNamespace(symbol="SPY", side="sell", type="market")
+    ]
+    with pytest.raises(RiskCheckError, match="gross exposure"):
+        agent.calculate_position_sizing(_signal("AAPL", SignalAction.BUY), num_symbols=2)
+
+
+def test_atr_stop_reads_bars_through_process_and_the_exit_is_recorded():
+    bars = []
+    for i in range(40):
+        price = 100.0 + (i % 4) * 0.3
+        stamp = ET.localize(datetime(2026, 10, 1) + timedelta(days=i))
+        bars.append(Bar(timestamp=stamp, open=price, high=price + 0.4, low=price - 0.4,
+                        close=price, volume=1_000_000, symbol="QQQ", timeframe="1Day"))
+    data = Mock()
+    data.process.return_value = {"QQQ": MarketData(symbol="QQQ", bars=bars)}
+    data.fetch_data.side_effect = AssertionError("fetch_data does not exist")
+    db = Mock()
+    execution = Mock()
+    execution.release_for_exit.return_value = 15.0
+    execution.submit_guarded_exit.return_value = {"order_id": "exit-9", "status": "new"}
+    manager = PositionManager(config=_config(), execution_agent=execution, data_agent=data, database_manager=db)
+
+    stop = manager._calculate_stop_price("QQQ", 100.0, 100.0, "MeanReversion")
+
+    assert stop is not None and stop > 95.0
+    data.process.assert_called()
+    assert manager._execute_stop_loss("QQQ", 15.0, 98.0, reason="RSI > 70") is True
+    db.log_trade.assert_called_once()
+    recorded = db.log_trade.call_args.args[0]
+    assert recorded.symbol == "QQQ" and recorded.action == SignalAction.SELL
+    assert db.log_trade.call_args.kwargs["execution_result"].order_id == "exit-9"
+
+
+def test_record_equity_writes_one_snapshot_and_swallows_a_database_error():
+    db = Mock()
+    record_equity(db, SimpleNamespace(equity="101344.31", cash="67098.75", buying_power="364282.56"))
+    assert db.log_equity_snapshot.call_args.kwargs["equity"] == pytest.approx(101344.31)
+
+    db.log_equity_snapshot.side_effect = RuntimeError("disk full")
+    record_equity(db, SimpleNamespace(equity=1.0))

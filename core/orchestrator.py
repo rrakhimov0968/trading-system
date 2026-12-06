@@ -105,6 +105,7 @@ class TradingSystemOrchestrator:
             # Initialize database manager for position context
             from utils.database import DatabaseManager
             db_manager = DatabaseManager(config=config)
+            self.db_manager = db_manager
             
             # Initialize PositionManager for stop-loss management
             self.position_manager = PositionManager(
@@ -194,6 +195,8 @@ class TradingSystemOrchestrator:
                 # This is the "hard brake" to prevent holding losing positions
                 try:
                     stop_results = self.position_manager.check_stops()
+                    if stop_results.get("errors"):
+                        logger.error("Position watchdog errors: %s", stop_results["errors"])
                     if stop_results.get("stop_orders_placed", 0) > 0:
                         logger.warning(
                             f"PositionManager exited {stop_results['stop_orders_placed']} position(s): "
@@ -202,8 +205,22 @@ class TradingSystemOrchestrator:
                 except Exception as e:
                     logger.exception(f"Error in PositionManager.check_stops: {str(e)}")
                     # Don't stop the main loop if position manager fails
+
+                try:
+                    account = self.execution_agent.get_account()
+                    from core.equity_log import record_equity
+                    record_equity(getattr(self, "db_manager", None), account)
+                    self.circuit_breaker.check_equity_drop(float(account.equity))
+                except Exception as e:
+                    logger.warning(f"Equity snapshot failed: {e}")
                 
-                self._run_iteration()
+                if self.circuit_breaker.is_open() or self.check_emergency_stop():
+                    try:
+                        self.execution_agent.cancel_managed_entries()
+                    except Exception:
+                        logger.exception("Could not verify cancellation of halted entries")
+                else:
+                    self._run_iteration()
                 
                 if self.running:  # Check again in case stop() was called
                     time.sleep(self.config.loop_interval_seconds)
@@ -303,7 +320,7 @@ class TradingSystemOrchestrator:
                 return False
 
             # Check 1: Equity hasn't dropped more than 20% from initial
-            initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "100000"))
+            initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "0"))
             if initial_equity > 0:
                 current_drawdown = (initial_equity - equity) / initial_equity
                 
@@ -598,7 +615,7 @@ class TradingSystemOrchestrator:
                         for signal in approved:
                             logger.info(
                                 f"  {signal.symbol}: {signal.action.value} {signal.qty} shares, "
-                                f"risk=${signal.risk_amount:.2f}, stop_loss=${signal.stop_loss:.2f if signal.stop_loss else 'N/A'}"
+                                f"risk=${(signal.risk_amount or 0):.2f}, stop_loss={signal.stop_loss}"
                             )
                     
                     if rejected:
@@ -730,58 +747,6 @@ class TradingSystemOrchestrator:
                             execution_results.append(execution_result)
                             continue
                         
-                        # NEW: Tier exposure check (CRITICAL - prevents drift)
-                        if self.tier_tracker and tier_exposures and account_value:
-                            tier = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                            if tier:
-                                # Estimate proposed position value
-                                proposed_value = (signal.qty or 0) * (signal.price or 0)
-                                # ATOMIC: Reserve exposure (Problem 2 Fix)
-                                approved_tier, tier_reason = self.tier_tracker.reserve_exposure(
-                                    tier=tier,
-                                    proposed_value=proposed_value,
-                                    current_tier_exposure=tier_exposures[tier],
-                                    account_value=account_value,
-                                    symbol=signal.symbol
-                                )
-                                
-                                if not approved_tier:
-                                    logger.warning(
-                                        f"🚫 SKIPPING BUY order for {signal.symbol}: Tier exposure check failed - {tier_reason}",
-                                        extra={
-                                            "symbol": signal.symbol,
-                                            "reason": "tier_exposure",
-                                            "tier": tier,
-                                            "tier_reason": tier_reason
-                                        }
-                                    )
-                                    execution_result.executed = False
-                                    execution_result.error = f"Tier exposure: {tier_reason}"
-                                    execution_results.append(execution_result)
-                                    continue
-                        
-                        # NEW: Signal freshness check (if using scanner)
-                        if self.signal_validator and scanner_data:
-                            try:
-                                current_price = signal.price
-                                if current_price:
-                                    validation = self.signal_validator.validate_from_scanner_data(
-                                        signal.symbol,
-                                        current_price,
-                                        scanner_data
-                                    )
-                                    
-                                    if not validation.valid:
-                                        logger.warning(
-                                            f"🚫 SKIPPING BUY order for {signal.symbol}: Signal freshness check failed - {validation.reason}"
-                                        )
-                                        execution_result.executed = False
-                                        execution_result.error = f"Signal freshness: {validation.reason}"
-                                        execution_results.append(execution_result)
-                                        continue
-                            except Exception as e:
-                                logger.warning(f"Signal freshness check failed for {signal.symbol}: {e}")
-                        
                         # NEW: Tiered position sizing (if enabled)
                         if self.tiered_sizer and account_value:
                             tier = self.symbol_tier_mapping.get(signal.symbol)
@@ -817,9 +782,6 @@ class TradingSystemOrchestrator:
                                                     "sizing_reason": meta.get('reason')
                                                 }
                                             )
-                                            # Release reserved exposure on failure (Problem 2 Fix)
-                                            if self.tier_tracker:
-                                                self.tier_tracker.release_exposure(tier, proposed_value, signal.symbol)
                                             execution_result.executed = False
                                             execution_result.error = f"Position sizing: {meta.get('reason', 'Failed')}"
                                             execution_results.append(execution_result)
@@ -870,109 +832,21 @@ class TradingSystemOrchestrator:
                             )
                         signal.qty = sell_qty
 
-                        # A resting protective stop holds these shares at the broker.
-                        # Cancel it first, then sell only what the broker reports as free.
-                        skip_reason = None
-                        try:
-                            sellable = self.execution_agent.release_for_exit(signal.symbol)
-                            if sellable is None:
-                                skip_reason = "Resting stop could not be released; exit not sent"
-                            else:
-                                sellable = float(sellable)
-                                if sellable <= 0:
-                                    skip_reason = "Exit already working or position closed"
-                                else:
-                                    signal.qty = round(min(sell_qty, sellable), 6)
-                        except Exception as e:
-                            skip_reason = f"Could not release resting stop: {e}"
-                        if skip_reason:
-                            logger.warning(f"🚫 SKIPPING SELL order for {signal.symbol}: {skip_reason}")
-                            execution_result.executed = False
-                            execution_result.error = skip_reason
-                            execution_results.append(execution_result)
-                            continue
-                    
-                    # CRITICAL FIX 3: Validate position sizing
-                    if signal.action == SignalAction.BUY and signal.qty:
-                        try:
-                            account = self.execution_agent.get_account()
-                            account_value = float(account.equity) if hasattr(account, 'equity') else float(account.cash)
-                            position_value = signal.qty * (signal.price or 0)
-                            
-                            if position_value > account_value * 0.25:  # Max 25% per position
-                                logger.error(
-                                    f"🚫 SKIPPING BUY order for {signal.symbol}: "
-                                    f"Position size ${position_value:,.2f} exceeds 25% of account "
-                                    f"(${account_value:,.2f}). This is a safety check."
-                                )
-                                execution_result.executed = False
-                                execution_result.error = f"Position size too large: ${position_value:,.2f} > ${account_value * 0.25:,.2f}"
-                                execution_results.append(execution_result)
-                                continue
-                        except Exception as e:
-                            logger.error(
-                                f"Refusing BUY for {signal.symbol}: position size could not be checked: {e}"
-                            )
-                            execution_result.executed = False
-                            execution_result.error = f"Position size check failed: {e}"
-                            execution_results.append(execution_result)
-                            continue
-                    
                     try:
-                        order_request = {
-                            "symbol": signal.symbol,
-                            "quantity": signal.qty or 1,
-                            "side": signal.action.value.lower(),
-                            "order_type": "market"
-                        }
-                        
-                        logger.info(
-                            f"Placing {signal.action.value} order: {signal.qty or 1} shares of {signal.symbol}"
-                        )
-                        
-                        # Fractional fallback owns any whole-share retry. Do not submit again here.
-                        order_id = None
-                        if self.config.enable_fractional_shares and signal.qty and signal.qty != int(signal.qty):
-                            from models.enums import OrderSide
-                            order_side = OrderSide.BUY if signal.action == SignalAction.BUY else OrderSide.SELL
-                            order = self.execution_agent.place_order_with_fallback(
-                                signal.symbol,
-                                signal.qty,
-                                order_side,
-                                'market'
-                            )
-                            if not order:
-                                execution_result.executed = False
-                                execution_result.error = "Order was not accepted"
-                                execution_results.append(execution_result)
-                                continue
-                            order_id = order.id if hasattr(order, 'id') else str(order)
-                            execution_result.order_id = order_id
-                            execution_result.fill_price = getattr(order, 'filled_avg_price', None) or None
-                            execution_result.executed = True
-                            executed_count += 1
-                        else:
-                            result = self.execution_agent.process(order_request)
-                            order_id = result.get('order_id')
-                            execution_result.order_id = order_id
-                            execution_result.executed = True
-                            execution_result.fill_price = result.get('fill_price')
-                            executed_count += 1
-                        
-                        logger.info(
-                            f"✅ Order submitted for {signal.symbol}: {order_id or 'N/A'}"
-                        )
-                        
-                        # Update position tracking after successful order
                         if signal.action == SignalAction.BUY:
+                            result = self.execution_agent.submit_guarded_entry(
+                                signal.symbol, signal.qty, signal.stop_loss,
+                                lambda: not self.circuit_breaker.is_open(),
+                                scanner_data=scanner_data,
+                            )
+                        else:
+                            result = self.execution_agent.submit_guarded_exit(signal.symbol, signal.qty)
+                        execution_result.record_submission(result)
+                        executed_count += int(execution_result.executed)
+                        if execution_result.order_id and not execution_result.error and signal.action == SignalAction.BUY:
                             position_symbols.add(signal.symbol)
-                            # Record order to prevent duplicates within cooldown period
                             self.order_tracker.record_order(signal.symbol)
-                        elif signal.action == SignalAction.SELL:
-                            position_symbols.discard(signal.symbol)
-                            # Clear tracking after SELL so we can buy again later
-                            self.order_tracker.clear_tracking(signal.symbol)
-                            
+
                     except Exception as e:
                         execution_result.executed = False
                         execution_result.error = str(e)
@@ -986,14 +860,6 @@ class TradingSystemOrchestrator:
                                 "action": signal.action.value
                             }
                         )
-                        # Release reserved exposure on execution failure (Problem 2 Fix)
-                        if signal.action == SignalAction.BUY and self.tier_tracker:
-                            tier_for_release = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                            if tier_for_release:
-                                proposed_value = (signal.qty or 0) * (signal.price or 0)
-                                if proposed_value > 0:
-                                    self.tier_tracker.release_exposure(tier_for_release, proposed_value, signal.symbol)
-                                    logger.info(f"🔓 Released reserved exposure for {signal.symbol} after execution failure")
                         # Continue with next trade
                     
                     execution_results.append(execution_result)

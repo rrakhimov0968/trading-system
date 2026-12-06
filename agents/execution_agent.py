@@ -1,6 +1,11 @@
 """Execution agent for trade execution via Alpaca API."""
+import fcntl
+import math
+import os
 import time
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
@@ -8,16 +13,23 @@ from alpaca.trading.requests import (
     MarketOrderRequest,
     LimitOrderRequest,
     StopOrderRequest,
+    StopLossRequest,
 )
 from alpaca.trading.enums import (
     OrderSide as AlpacaOrderSide,
+    OrderClass,
     QueryOrderStatus,
     TimeInForce,
     TimeInForce as AlpacaTimeInForce,
 )
 from alpaca.common.exceptions import APIError as AlpacaAPIError
+from requests import Session
+from requests.adapters import HTTPAdapter
 
 from agents.base import BaseAgent
+from core.entry_guard import DefiniteOrderRejection, submit_entry, positive
+from core.market_hours import is_market_open
+from core.signal_validator import SignalValidator
 from models.enums import OrderSide
 from models.validation import (
     validate_symbol,
@@ -39,10 +51,18 @@ def _optional_float(value: Any) -> Optional[float]:
         return None
     if isinstance(value, (int, float, str)):
         try:
-            return float(value)
+            number = float(value)
+            return number if math.isfinite(number) else None
         except ValueError:
             return None
     return None
+
+
+class BrokerHTTPAdapter(HTTPAdapter):
+    def send(self, request, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = (5, 10)
+        return super().send(request, **kwargs)
 
 
 class ExecutionAgent(BaseAgent):
@@ -77,6 +97,17 @@ class ExecutionAgent(BaseAgent):
         )
         self.log_info(f"Rate limiter configured: 200 requests/minute")
         
+        # Validate routing before handing credentials to the SDK.
+        paper = self.config.alpaca.paper
+        expected = "https://paper-api.alpaca.markets" if paper else "https://api.alpaca.markets"
+        override = self.config.alpaca.base_url
+        if (self.config.trading_mode.value == "paper") != paper:
+            raise ExecutionError("Broker routing disagrees with trading mode")
+        if not paper and os.getenv("ALLOW_LIVE_TRADING") != "true":
+            raise ExecutionError("Live broker access requires ALLOW_LIVE_TRADING=true")
+        if override and override.rstrip("/") != expected:
+            raise ExecutionError("Broker URL override does not match the selected Alpaca environment")
+
         # Initialize Alpaca client
         try:
             self.client = TradingClient(
@@ -85,6 +116,8 @@ class ExecutionAgent(BaseAgent):
                 paper=self.config.alpaca.paper,
                 url_override=self.config.alpaca.base_url
             )
+            if isinstance(getattr(self.client, "_session", None), Session):
+                self.client._session.mount("https://", BrokerHTTPAdapter())
             self.log_info(
                 f"ExecutionAgent initialized (mode: {'PAPER' if self.config.alpaca.paper else 'LIVE'})"
             )
@@ -143,25 +176,9 @@ class ExecutionAgent(BaseAgent):
                     correlation_id=self._correlation_id
                 )
             
-            # Get fill price if available (for filled orders)
-            fill_price = _optional_float(getattr(order, "filled_avg_price", None))
-            if fill_price is None:
-                fill_price = _optional_float(getattr(order, "filled_price", None))
+            return self.order_result(order)
             
-            result = {
-                "order_id": order.id,
-                "symbol": order.symbol,
-                "quantity": order.qty,
-                "side": order.side.value,
-                "status": order.status.value if hasattr(order.status, 'value') else str(order.status),
-                "fill_price": fill_price,  # Include fill_price if available
-                "correlation_id": self._correlation_id
-            }
-            
-            self.log_info("Order executed successfully", result=result)
-            return result
-            
-        except ValidationError as e:
+        except (ValidationError, DefiniteOrderRejection):
             raise
         except Exception as e:
             error = self.handle_error(e, context={"order_request": order_request})
@@ -171,6 +188,57 @@ class ExecutionAgent(BaseAgent):
                 details={"original_error": str(e)}
             ) from error
     
+    def order_result(self, order: Any) -> Dict[str, Any]:
+        return {
+            "order_id": str(order.id),
+            "symbol": getattr(order, "symbol", None),
+            "quantity": getattr(order, "qty", None),
+            "side": self._order_field(order, "side"),
+            "status": self._order_field(order, "status"),
+            "filled_qty": _optional_float(getattr(order, "filled_qty", None)),
+            "fill_price": _optional_float(getattr(order, "filled_avg_price", None)),
+            "correlation_id": self._correlation_id,
+        }
+
+    def submit_guarded_entry(self, symbol, quantity, stop_price, entry_allowed, *, scanner_data=None):
+        """Submit a price-bounded BUY with protection for whole shares."""
+        symbol = validate_symbol(symbol)
+        quantity = validate_quantity(quantity)
+        if quantity != int(quantity):
+            if not self.config.enable_fractional_shares:
+                raise ExecutionError("Fractional entries are disabled")
+            asset = self.client.get_asset(symbol)
+            if getattr(asset, "fractionable", None) is not True:
+                raise ExecutionError(f"Fractional entry not confirmed for {symbol}")
+        limit_price = round(positive(self._reference_price(symbol, OrderSide.BUY, max_age_seconds=60)), 2)
+        stop_price = round(positive(stop_price), 2)
+        if self.config.use_scanner:
+            if not scanner_data or not scanner_data.get("scan_timestamp"):
+                raise ExecutionError("Scanner timestamp is required for scanner-driven entries")
+            validator = SignalValidator(
+                max_gap_pct=self.config.max_gap_pct,
+                max_signal_age_hours=self.config.max_signal_age_hours,
+            )
+            validation = validator.validate_from_scanner_data(symbol, limit_price, scanner_data)
+            if not validation.valid:
+                raise ExecutionError(validation.reason)
+
+        def send(intent_id):
+            protection = {}
+            if quantity == int(quantity):
+                protection = {"order_class": OrderClass.OTO, "stop_loss": StopLossRequest(stop_price=stop_price)}
+            request = LimitOrderRequest(
+                symbol=symbol, qty=quantity, side=AlpacaOrderSide.BUY,
+                limit_price=limit_price, time_in_force=TimeInForce.DAY,
+                client_order_id=intent_id, **protection,
+            )
+            return self.order_result(self._submit_idempotent(request))
+
+        return submit_entry(
+            self, symbol, quantity, limit_price, stop_price, send,
+            lambda: is_market_open() and entry_allowed()
+        )
+
     @retry_with_backoff(
         config=RetryConfig(max_attempts=3, initial_delay=1.0),
     )
@@ -275,6 +343,8 @@ class ExecutionAgent(BaseAgent):
             
             return order
             
+        except DefiniteOrderRejection:
+            raise
         except AlpacaAPIError as e:
             self.log_exception(f"Alpaca API error placing order for {symbol}", e)
             raise ExecutionError(
@@ -307,7 +377,7 @@ class ExecutionAgent(BaseAgent):
         except Exception:
             return None
         order_id = getattr(order, "id", None)
-        if not isinstance(order_id, str) or not order_id:
+        if not isinstance(order_id, (str, uuid.UUID)) or not order_id:
             return None
         return order
 
@@ -343,6 +413,9 @@ class ExecutionAgent(BaseAgent):
                 )
                 return existing
             if not client_order_id or not self._ambiguous_submit_error(first_error):
+                status = getattr(first_error, "status_code", None)
+                if status in {400, 401, 403, 404, 422} and "client_order_id" not in str(first_error).lower():
+                    raise DefiniteOrderRejection(f"Failed to place order: {first_error}") from first_error
                 raise
             self.log_warning(
                 f"Ambiguous submit for {client_order_id}; retrying once with the same client order id"
@@ -355,7 +428,7 @@ class ExecutionAgent(BaseAgent):
                     return existing
                 raise
 
-    def _reference_price(self, symbol: str, side: OrderSide) -> float:
+    def _reference_price(self, symbol: str, side: OrderSide, max_age_seconds: Optional[float] = None) -> float:
         """Price a notional order from the data API. Missing quotes refuse the order."""
         if self._market_data_client is None:
             from alpaca.data.historical import StockHistoricalDataClient
@@ -363,6 +436,9 @@ class ExecutionAgent(BaseAgent):
                 api_key=self.config.alpaca.api_key,
                 secret_key=self.config.alpaca.secret_key,
             )
+        session = getattr(self._market_data_client, "_session", None)
+        if isinstance(session, Session) and not isinstance(session.get_adapter("https://"), BrokerHTTPAdapter):
+            session.mount("https://", BrokerHTTPAdapter())
         from alpaca.data.requests import StockLatestQuoteRequest
         quotes = self._market_data_client.get_stock_latest_quote(
             StockLatestQuoteRequest(symbol_or_symbols=symbol)
@@ -373,6 +449,13 @@ class ExecutionAgent(BaseAgent):
                 f"No quote for {symbol}; refusing to price a notional order",
                 correlation_id=self._correlation_id,
             )
+        if max_age_seconds is not None:
+            stamp = getattr(quote, "timestamp", None)
+            if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+                raise ExecutionError(f"Quote timestamp missing for {symbol}")
+            age = (datetime.now(timezone.utc) - stamp).total_seconds()
+            if not -5 <= age <= max_age_seconds:
+                raise ExecutionError(f"Quote is outside the accepted age window for {symbol}")
         raw = quote.ask_price if side == OrderSide.BUY else quote.bid_price
         price = float(raw or 0)
         if price <= 0:
@@ -392,6 +475,16 @@ class ExecutionAgent(BaseAgent):
         orders = self.client.get_orders(filter=request)
         return list(orders or [])
 
+    def cancel_managed_entries(self) -> None:
+        for order in self.get_open_orders():
+            order_id = getattr(order, "client_order_id", "")
+            if self._order_field(order, "side") == "buy" and isinstance(order_id, str) and order_id.startswith("entry-"):
+                try:
+                    self.client.cancel_order_by_id(order.id)
+                    self.log_warning(f"Requested cancellation of halted entry {order.id}")
+                except Exception:
+                    self.logger.exception("Could not cancel halted entry %s", order.id)
+
     def has_working_order(self, symbol: str, side: Optional[OrderSide] = None) -> bool:
         """True when an order is already working. Unknown state is treated as working."""
         try:
@@ -410,8 +503,19 @@ class ExecutionAgent(BaseAgent):
         """Rest a GTC stop sell if one is not already working. Does not replace an existing stop."""
         if qty <= 0 or stop_price <= 0:
             return False
-        if self.has_working_order(symbol, OrderSide.SELL):
-            return True
+        try:
+            sells = [o for o in self.get_open_orders(symbol) if self._order_field(o, "side") == "sell"]
+        except Exception as exc:
+            self.log_error(f"Cannot verify protection for {symbol}: {exc}")
+            return False
+        if sells:
+            return any(
+                self._is_protective_stop(order)
+                and (_optional_float(getattr(order, "qty", None)) or 0)
+                - (_optional_float(getattr(order, "filled_qty", None)) or 0) >= qty - 1e-6
+                and (_optional_float(getattr(order, "stop_price", None)) or 0) >= stop_price - 0.005
+                for order in sells
+            )
         order_data = StopOrderRequest(
             symbol=symbol,
             qty=round(float(qty), 6),
@@ -521,6 +625,53 @@ class ExecutionAgent(BaseAgent):
         self.log_info(f"No {symbol} position at the broker; nothing to exit")
         return 0.0
     
+    def submit_guarded_exit(self, symbol, quantity):
+        """Serialize stop release and exact-quantity exit on this host."""
+        symbol = validate_symbol(symbol)
+        quantity = validate_quantity(quantity)
+        path = Path(os.getenv("ENTRY_STATE_PATH", "state/entry_intents.sqlite3"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mode = "paper" if self.config.alpaca.paper else "live"
+        lock_path = path.with_name(f"{path.name}.{mode}.{symbol}.exit.lock")
+        intent_path = lock_path.with_suffix(".intent")
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not self.client.get_clock().is_open:
+                raise ExecutionError("Broker clock reports a closed session")
+            if intent_path.exists():
+                previous = self._order_by_client_id(intent_path.read_text().strip())
+                status = self._order_field(previous, "status")
+                if status not in {"filled", "canceled", "expired", "rejected", "replaced"}:
+                    raise ExecutionError(f"Unresolved exit intent for {symbol}")
+                intent_path.unlink()
+            orders = self.get_open_orders(symbol)
+            stops = [_optional_float(getattr(o, "stop_price", None)) for o in orders if self._is_protective_stop(o)]
+            sellable = self.release_for_exit(symbol)
+            if sellable is None:
+                raise ExecutionError(f"Cannot establish sellable quantity for {symbol}")
+            if sellable <= 0:
+                return {}
+            exit_qty = min(quantity, sellable)
+            client_order_id = self._new_client_order_id(symbol, "exit")
+            with intent_path.open("x") as intent:
+                intent.write(client_order_id)
+                intent.flush()
+                os.fsync(intent.fileno())
+            try:
+                result = self.process({
+                    "symbol": symbol, "quantity": exit_qty, "side": "sell",
+                    "order_type": "market", "client_order_id": client_order_id,
+                })
+            except DefiniteOrderRejection:
+                result = {"status": "rejected", "filled_qty": 0}
+
+            if result["status"] in {"canceled", "expired", "rejected"} and not result["filled_qty"]:
+                intent_path.unlink()
+                old_stop = max((price for price in stops if price), default=None)
+                if old_stop and not self.ensure_protective_stop(symbol, sellable, old_stop):
+                    self.log_error(f"Exit rejected and stop restoration failed for {symbol}")
+            return result
+
     def get_positions(self) -> List[Any]:
         """
         Get all open positions with error handling.
@@ -718,6 +869,9 @@ class ExecutionAgent(BaseAgent):
         Returns:
             Order object if successful, None if failed
         """
+        qty = validate_quantity(qty)
+        if side == OrderSide.SELL:
+            return self.place_market_order(symbol, qty, side)
         is_fractional = (qty != int(qty))
         
         # Strategy 1: Try fractional if applicable

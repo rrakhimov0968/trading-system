@@ -111,7 +111,7 @@ class TieredPositionSizer:
         
         logger.info(
             f"TieredPositionSizer initialized: "
-            f"account=${account_value:,.0f}, "
+            f"account={account_value}, "
             f"fractional={'enabled' if use_fractional else 'disabled'}, "
             f"min_notional=${min_notional:.2f}"
         )

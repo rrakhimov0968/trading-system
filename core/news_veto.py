@@ -26,9 +26,7 @@ class NewsVetoChecker:
     whether a binary event (earnings shock, M&A, regulatory halt, bankruptcy)
     makes entering a new long position unsafe.
 
-    Only runs when ENABLE_NEWS_VETO=true. If Ollama or the news endpoint is
-    unreachable, it logs a warning and returns veto=False so the deterministic
-    risk controls remain authoritative.
+    Only runs when ENABLE_NEWS_VETO=true. An unavailable required input blocks entries.
     """
 
     ALPACA_NEWS_URL = "https://data.alpaca.markets/v1beta1/news"
@@ -45,10 +43,10 @@ class NewsVetoChecker:
                 timeout=20.0,
             )
 
-    def fetch_recent_headlines(self, symbol: str, limit: int = 5) -> List[str]:
+    def fetch_recent_headlines(self, symbol: str, limit: int = 5) -> Optional[List[str]]:
         alpaca_cfg = getattr(self.config, "alpaca", None)
         if not alpaca_cfg or not alpaca_cfg.api_key or not alpaca_cfg.secret_key:
-            return []
+            return None
         try:
             resp = requests.get(
                 self.ALPACA_NEWS_URL,
@@ -64,17 +62,19 @@ class NewsVetoChecker:
             return [a.get("headline", "").strip() for a in articles if a.get("headline")]
         except Exception as e:
             logger.debug(f"Could not fetch Alpaca news for {symbol}: {e}")
-            return []
+            return None
 
     def check(self, symbol: str) -> NewsVetoResult:
         headlines = self.fetch_recent_headlines(symbol)
+        if headlines is None:
+            return NewsVetoResult(veto=True, reason="Headline feed unavailable")
         if not headlines:
             return NewsVetoResult(veto=False, reason="No recent headlines", headlines_checked=0)
 
         if not self.ollama.is_available():
-            logger.debug(f"Ollama unavailable; skipping news veto for {symbol}")
+            logger.debug(f"Ollama unavailable; blocking entry for {symbol}")
             return NewsVetoResult(
-                veto=False,
+                veto=True,
                 reason="Local Ollama unavailable",
                 headlines_checked=len(headlines),
             )
@@ -97,8 +97,10 @@ class NewsVetoChecker:
                 max_tokens=160,
             )
             parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or type(parsed.get("veto")) is not bool:
+                raise ValueError("Expected a JSON object with a boolean veto")
             return NewsVetoResult(
-                veto=bool(parsed.get("veto", False)),
+                veto=parsed["veto"],
                 event_type=str(parsed.get("event_type", "none")),
                 reason=str(parsed.get("reason", ""))[:200],
                 headlines_checked=len(headlines),
@@ -106,7 +108,7 @@ class NewsVetoChecker:
         except Exception as e:
             logger.warning(f"News veto LLM parsing failed for {symbol}: {e}")
             return NewsVetoResult(
-                veto=False,
+                veto=True,
                 reason=f"LLM parse failed: {e}",
                 headlines_checked=len(headlines),
             )

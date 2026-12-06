@@ -49,6 +49,7 @@ def get_sp500_symbols() -> List[str]:
         import requests
         from bs4 import BeautifulSoup
         
+        logger.warning("Using present-day index membership. Historical results have survivorship bias.")
         url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
         response = requests.get(url, timeout=10)
         soup = BeautifulSoup(response.content, 'html.parser')

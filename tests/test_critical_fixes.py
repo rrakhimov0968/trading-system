@@ -47,6 +47,8 @@ class TestProblem1_DeterministicPipeline:
         signal = TradingSignal(
             symbol='SPY',
             action=SignalAction.BUY,
+            strategy_name='TrendFollowing',
+            confidence=0.75,
             price=688.0,
             qty=None,
             timestamp=datetime.now()

@@ -1,13 +1,47 @@
 # Trading System Commands Reference
 
-## 🧪 Testing Commands (NEW - Critical Fixes)
+## 🧪 Testing Commands (Comprehensive Test Suite)
 
-### Quick Test All Critical Fixes
+### Run Complete Test Suite
 ```bash
-python3 tests/test_critical_fixes.py
+# Run all test categories (recommended)
+./run_test_suite.sh
+
+# Or use pytest directly
+pytest tests/ -v
 ```
 
-### Run All Tests via Script
+### Run Specific Test Categories
+```bash
+# Unit tests only (fast, isolated)
+pytest tests/ -v -m "unit"
+
+# Integration tests (no API required)
+pytest tests/ -v -m "integration and not api"
+
+# Safety mechanism tests
+pytest tests/test_framework/test_safety_mechanisms.py -v
+
+# Edge case tests
+pytest tests/test_framework/test_edge_cases.py -v
+
+# End-to-end tests
+pytest tests/test_framework/test_orchestrator_e2e.py -v
+
+# Critical fixes validation
+pytest tests/test_critical_fixes.py -v
+```
+
+### Test with Coverage
+```bash
+# Generate coverage report
+pytest tests/ -v --cov=. --cov-report=html --cov-report=term-missing
+
+# View HTML report
+open htmlcov/index.html
+```
+
+### Run Legacy Test Scripts
 ```bash
 ./run_tests.sh              # Run all basic tests
 ./run_tests.sh critical     # Test critical fixes only
@@ -260,7 +294,7 @@ python query_todays_trades.py --buys --symbol AAPL
 ### Query Recent Trades
 
 ```bash
-# Last 7 days (default)
+# Last 7 days (default) — executed trades only (matches Alpaca fills)
 python query_recent_trades.py
 
 # Last 30 days
@@ -271,6 +305,9 @@ python query_recent_trades.py --symbol AAPL --days 7
 
 # Limit results
 python query_recent_trades.py --days 7 --limit 50
+
+# Include failed/non-executed attempts (debug: rejections, "no position", etc.)
+python query_recent_trades.py --days 7 --include-failed
 ```
 
 ### Direct SQL Queries
@@ -703,6 +740,15 @@ python main.py
 
 # CHECK TODAY'S TRADES
 python query_todays_trades.py
+
+# (Debug) include failed/non-executed attempts
+python query_todays_trades.py --include-failed
+
+# CHECK RECENT TRADES (executed-only; matches Alpaca fills)
+python query_recent_trades.py
+
+# (Debug) include failed/non-executed attempts
+python query_recent_trades.py --include-failed
 
 # RUN BACKTEST
 python scripts/backtest_sp500.py --strategy MeanReversion

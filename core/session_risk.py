@@ -25,15 +25,27 @@ def _today_et() -> str:
 def _read() -> dict:
     path = _state_path()
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        state = json.loads(path.read_text())
+        if not isinstance(state, dict):
+            raise ValueError("Session risk state must be a JSON object")
+        return state
+    except FileNotFoundError:
         return {}
 
 
 def _write(payload: dict) -> None:
     path = _state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload))
+    from tempfile import NamedTemporaryFile
+
+    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temp:
+        try:
+            json.dump(payload, temp)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.replace(temp.name, path)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
 
 
 def session_start_equity(current_equity: float) -> float:
@@ -49,7 +61,7 @@ def session_start_equity(current_equity: float) -> float:
 
 
 def daily_loss_fraction(current_equity: float) -> Optional[float]:
-    """Loss since the session open, as a fraction of starting equity."""
+    """Loss since the first local equity sample, as a fraction of that sample."""
     start = session_start_equity(current_equity)
     if start <= 0:
         return None
@@ -57,7 +69,7 @@ def daily_loss_fraction(current_equity: float) -> Optional[float]:
 
 
 def buys_blocked(current_equity: float, max_daily_loss: float) -> Tuple[bool, str]:
-    """Block new buys when realized session loss reaches the configured limit."""
+    """Block new buys when the local equity loss reaches the configured limit."""
     if current_equity <= 0:
         return True, "Account equity is not positive"
     try:

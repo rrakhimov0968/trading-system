@@ -2,11 +2,28 @@
 import logging
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Any, Dict, Optional
 from config.settings import AppConfig, LogLevel
+
+
+_URL_AUTH = re.compile(r"(?i)(://[^:/@\s]+:)[^@\s]+(@)")
+_SECRET_FIELD = re.compile(
+    r"""(?i)(["']?(?:[a-z0-9_-]*api[_-]?key|[a-z0-9_-]*secret[_-]?key|password|authorization)["']?\s*[:=]\s*)(["']?)(?:bearer\s+)?[^"'\s,;}]+"""
+)
+
+
+def redact_log_text(value: str) -> str:
+    value = _URL_AUTH.sub(r"\1***\2", value)
+    return _SECRET_FIELD.sub(r"\1\2***", value)
+
+
+class RedactingTextFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_log_text(super().format(record))
 
 
 class CorrelationIDFilter(logging.Filter):
@@ -28,7 +45,7 @@ class StructuredFormatter(logging.Formatter):
             "timestamp": datetime.utcnow().isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_log_text(record.getMessage()),
         }
         
         # Add correlation ID if present
@@ -45,11 +62,14 @@ class StructuredFormatter(logging.Formatter):
                 'correlation_id', 'asctime'
             ]:
                 if isinstance(value, (str, int, float, bool, type(None))):
-                    log_data[key] = value
+                    if key.lower() in {"api_key", "secret_key", "authorization", "password", "database_url"}:
+                        log_data[key] = "***"
+                    else:
+                        log_data[key] = redact_log_text(value) if isinstance(value, str) else value
         
         # Add exception info if present
         if record.exc_info:
-            log_data["exception"] = self.formatException(record.exc_info)
+            log_data["exception"] = redact_log_text(self.formatException(record.exc_info))
         
         return json.dumps(log_data)
 
@@ -88,7 +108,7 @@ def setup_logging(config: Optional[AppConfig] = None) -> None:
     if use_json:
         formatter = StructuredFormatter()
     else:
-        formatter = logging.Formatter(
+        formatter = RedactingTextFormatter(
             '%(asctime)s - %(name)s - %(levelname)s - [%(correlation_id)s] - %(message)s',
             datefmt='%Y-%m-%d %H:%M:%S'
         )

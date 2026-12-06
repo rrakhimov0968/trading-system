@@ -11,8 +11,12 @@ import streamlit as st
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config.settings import get_config
-from utils.database import DatabaseManager, EquityCurve, IterationLog, TradeHistory, AuditReportLog
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
+
+from config.settings import DatabaseConfig, LLMConfig
+from utils.database import EquityCurve, IterationLog, TradeHistory, AuditReportLog
 from utils.local_llm import OllamaClient
 
 st.set_page_config(
@@ -35,10 +39,12 @@ st.title("Trading System Monitor")
 st.caption("Reads persisted state from SQLite and `state/` — never spawns a duplicate orchestrator.")
 
 try:
-    config = get_config()
-    db = DatabaseManager(config=config)
-except Exception as exc:
-    st.error(f"Could not load configuration or database: {exc}")
+    url = make_url(os.getenv("MONITOR_DATABASE_URL") or DatabaseConfig.from_env().url)
+    if url.get_backend_name() == "sqlite":
+        url = url.set(database=Path(url.database).resolve().as_uri()).update_query_dict({"mode": "ro", "uri": "true"})
+    engine = create_engine(url)
+except Exception:
+    st.error("Could not load monitoring database configuration.")
     st.stop()
 
 risk_state = _read_json(os.getenv("RISK_STATE_PATH", "state/risk_session.json"))
@@ -51,23 +57,24 @@ with st.sidebar:
     if st.button("Refresh"):
         st.rerun()
 
-    st.write(f"**Trading Mode:** `{config.trading_mode.value.upper()}`")
-    st.write(f"**Alpaca Paper:** `{config.alpaca.paper}`")
-    st.write(f"**Signal Timeframe:** `{config.signal_timeframe}`")
-    st.write(f"**Daily Once/Session:** `{config.daily_signal_once_per_session}`")
+    st.write("**Configured mode:**", os.getenv("TRADING_MODE", "paper"))
+
+    st.write("**Signal timeframe:**", os.getenv("SIGNAL_TIMEFRAME", "1Day"))
+
     st.write(f"**Last Signal Date (ET):** `{schedule_state.get('last_signal_date_et', 'none')}`")
 
     if emergency_active:
-        st.error("EMERGENCY_STOP file is present — trading halted")
+        st.error("EMERGENCY_STOP is active. New entries are blocked.")
     else:
         st.success("EMERGENCY_STOP not set")
 
     st.markdown("---")
     st.header("Local Ollama")
-    if config.ollama:
+    ollama_config = LLMConfig.ollama_from_env()
+    if ollama_config:
         ollama = OllamaClient(
-            base_url=config.ollama.base_url or "http://localhost:11434",
-            model=config.ollama.model or "qwen2.5:14b",
+            base_url=ollama_config.base_url or "http://localhost:11434",
+            model=ollama_config.model or "qwen2.5:14b",
         )
         if ollama.is_available():
             models = ollama.list_models()
@@ -79,9 +86,9 @@ with st.sidebar:
     else:
         st.info("Ollama disabled (`ENABLE_OLLAMA=false`)")
 
-with db.session() as session:
+with Session(engine) as session:
     trades = session.query(TradeHistory).order_by(TradeHistory.timestamp.desc()).limit(100).all()
-    equities = session.query(EquityCurve).order_by(EquityCurve.timestamp.asc()).limit(500).all()
+    equities = list(reversed(session.query(EquityCurve).order_by(EquityCurve.timestamp.desc()).limit(500).all()))
     iterations = session.query(IterationLog).order_by(IterationLog.timestamp.desc()).limit(50).all()
     reports = session.query(AuditReportLog).order_by(AuditReportLog.timestamp.desc()).limit(10).all()
 

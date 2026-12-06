@@ -123,7 +123,7 @@ class TestPositionSizing:
         agent = RiskAgent(config=mock_config)
         agent._account_balance = 10000.0
         
-        with pytest.raises(RiskCheckError, match="No historical data"):
+        with pytest.raises(RiskCheckError, match="Price required"):
             agent.calculate_position_sizing(signal)
     
     def test_position_sizing_low_confidence(self, mock_config, sample_signal):
@@ -156,15 +156,15 @@ class TestPositionSizing:
         assert sample_signal.risk_amount <= max_risk
     
     def test_position_sizing_daily_loss_limit(self, mock_config, sample_signal):
-        """Test that daily loss limit is enforced."""
+        """Planned risk is not accumulated, so a large old counter does not block a buy."""
         agent = RiskAgent(config=mock_config)
         agent._account_balance = 10000.0
-        # Set daily loss close to limit
-        agent._current_daily_loss = 0.04 * agent._account_balance  # 4% already lost
-        
-        # This should fail because adding another 2% would exceed 5% daily limit
-        with pytest.raises(RiskCheckError, match="daily loss limit"):
-            agent.calculate_position_sizing(sample_signal)
+        agent._current_daily_loss = agent._account_balance
+
+        agent.calculate_position_sizing(sample_signal)
+
+        assert sample_signal.qty is not None and sample_signal.qty >= 1
+        assert agent._current_daily_loss == agent._account_balance
 
 
 @pytest.mark.unit

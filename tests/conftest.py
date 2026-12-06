@@ -7,20 +7,33 @@ from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 
-from config.settings import AppConfig, TradingMode, LogLevel, AlpacaConfig
+if os.getenv("TRADING_OFFLINE_TESTS") == "true":
+    import socket
+    import dotenv
+
+    def _deny_network(*args, **kwargs):
+        raise RuntimeError("External network disabled for offline tests")
+
+    dotenv.load_dotenv = lambda *args, **kwargs: False
+    socket.socket.connect = _deny_network
+    socket.socket.connect_ex = _deny_network
+    socket.getaddrinfo = _deny_network
+
+from config.settings import AppConfig, TradingMode, LogLevel, AlpacaConfig, DatabaseConfig
 from agents.execution_agent import ExecutionAgent
 from models.market_data import MarketData, Bar
 from models.signal import TradingSignal, SignalAction
 
 
 @pytest.fixture
-def mock_config() -> AppConfig:
+def mock_config(tmp_path) -> AppConfig:
     """Create a mock configuration for testing."""
     from config.settings import DataProviderConfig, DataProvider
     
     return AppConfig(
         trading_mode=TradingMode.PAPER,
         log_level=LogLevel.DEBUG,
+        database=DatabaseConfig(url=f"sqlite:///{tmp_path / 'mock.db'}"),
         alpaca=AlpacaConfig(
             api_key="test_api_key",
             secret_key="test_secret_key",
@@ -71,12 +84,23 @@ def execution_agent(mock_config, mock_alpaca_client) -> ExecutionAgent:
 
 
 @pytest.fixture(autouse=True)
-def setup_test_env(monkeypatch):
-    """Set up test environment variables."""
+def setup_test_env(monkeypatch, tmp_path):
+    """Set up test environment variables.
+
+    Point the database and the session files at a temp directory so a test
+    run cannot write into the production ledger or the live risk state.
+    """
+    if os.getenv("TRADING_OFFLINE_TESTS") == "true":
+        monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ALPACA_API_KEY", "test_key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "test_secret")
     monkeypatch.setenv("TRADING_MODE", "paper")
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/test.db")
+    monkeypatch.setenv("RISK_STATE_PATH", str(tmp_path / "risk_session.json"))
+    monkeypatch.setenv("ORDER_TRACKER_STATE_PATH", str(tmp_path / "order_tracker.json"))
+    monkeypatch.setenv("ENTRY_STATE_PATH", str(tmp_path / "entry_intents.sqlite3"))
+    monkeypatch.setenv("SIGNAL_SCHEDULE_STATE_PATH", str(tmp_path / "signal_schedule.json"))
 
 
 @pytest.fixture

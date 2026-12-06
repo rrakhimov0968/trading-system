@@ -1,6 +1,6 @@
 """Guards that must hold before a paper dry run or live capital."""
 from datetime import datetime
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
@@ -129,3 +129,40 @@ def test_two_fills_do_not_share_a_primary_key(mock_config):
     trades = db.get_trade_history()
     assert len(trades) == 2
     assert {t.symbol for t in trades} == {"AAPL", "MSFT"}
+
+
+@pytest.mark.parametrize("invalid_state", ["{broken", "[]"])
+def test_corrupt_session_state_blocks_entries_without_rewriting_baseline(tmp_path, monkeypatch, invalid_state):
+    from core.session_risk import buys_blocked
+
+    state = tmp_path / "invalid-risk-state.json"
+    state.write_text(invalid_state)
+    monkeypatch.setenv("RISK_STATE_PATH", str(state))
+    blocked, reason = buys_blocked(100_000, 0.05)
+    assert blocked
+    assert "baseline" in reason
+    assert state.read_text() == invalid_state
+
+
+@pytest.mark.parametrize("setup, expected", [
+    ("wrong_mode", "routing disagrees"),
+    ("unknown_host", "URL override"),
+    ("live_disabled", "ALLOW_LIVE_TRADING"),
+])
+def test_unsafe_routing_is_rejected_before_client_construction(mock_config, monkeypatch, setup, expected):
+    from agents.execution_agent import ExecutionAgent
+    from config.settings import TradingMode
+    from utils.exceptions import ExecutionError
+
+    monkeypatch.delenv("ALLOW_LIVE_TRADING", raising=False)
+    if setup == "wrong_mode":
+        mock_config.alpaca.paper = False
+    elif setup == "unknown_host":
+        mock_config.alpaca.base_url = "https://example.invalid"
+    else:
+        mock_config.alpaca.paper = False
+        mock_config.trading_mode = TradingMode.LIVE
+    with patch("agents.execution_agent.TradingClient") as trading_client:
+        with pytest.raises(ExecutionError, match=expected):
+            ExecutionAgent(config=mock_config)
+    trading_client.assert_not_called()

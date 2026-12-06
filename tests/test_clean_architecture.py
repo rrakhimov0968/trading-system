@@ -226,7 +226,7 @@ def test_protective_stop_uses_unique_client_order_ids():
     agent._correlation_id = "test"
     agent.log_info = lambda *a, **k: None
     agent.log_warning = lambda *a, **k: None
-    agent.has_working_order = Mock(return_value=False)
+    agent.get_open_orders = Mock(return_value=[])
     agent._submit_idempotent = Mock(return_value=Mock(id="s1"))
 
     assert agent.ensure_protective_stop("AAPL", 5.0, 140.0) is True
@@ -234,3 +234,18 @@ def test_protective_stop_uses_unique_client_order_ids():
     id1 = agent._submit_idempotent.call_args_list[0].args[0].client_order_id
     id2 = agent._submit_idempotent.call_args_list[1].args[0].client_order_id
     assert id1 != id2
+
+
+@pytest.mark.parametrize("feed, available, output", [
+    (None, True, '{"veto": false}'),
+    (["headline"], False, '{"veto": false}'),
+    (["headline"], True, '{"veto": "false"}'),
+    (["headline"], True, "{malformed"),
+])
+def test_required_news_veto_blocks_on_unavailable_or_invalid_inputs(mock_config, feed, available, output):
+    model = Mock()
+    model.is_available.return_value = available
+    model.chat.return_value = output
+    checker = NewsVetoChecker(config=mock_config, ollama_client=model)
+    checker.fetch_recent_headlines = Mock(return_value=feed)
+    assert checker.check("AAPL").veto is True

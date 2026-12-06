@@ -91,7 +91,9 @@ class WalkForwardAnalyzer:
                 if isinstance(original_ohlc, dict):
                     sliced_ohlc = {}
                     for field_name, sym_map in original_ohlc.items():
-                        if isinstance(sym_map, dict):
+                        if isinstance(sym_map, pd.DataFrame):
+                            sliced_ohlc[field_name] = sym_map.reindex(period_data.index)
+                        elif isinstance(sym_map, dict):
                             sliced_ohlc[field_name] = {
                                 sym: series.reindex(period_data.index)
                                 if hasattr(series, 'reindex') else series
@@ -109,7 +111,7 @@ class WalkForwardAnalyzer:
                 )
                 
                 # Run backtest
-                portfolio = self.engine.run_backtest(period_data, entries, exits)
+                portfolio = self.engine.run_backtest(period_data, entries, exits, strategy_config=strategy_config)
                 
                 # Safely convert Series (multi-symbol) or scalar metrics to floats
                 def _to_scalar(val) -> float:
@@ -156,7 +158,8 @@ class WalkForwardAnalyzer:
             
             # Check for consistency
             is_consistent = (
-                sharpe_range < 1.0 and  # Sharpe doesn't vary by more than 1.0
+                len(results) == self.n_splits and len(results) >= 2
+                and sharpe_range < 1.0 and  # Sharpe doesn't vary by more than 1.0
                 return_range < 50.0  # Returns don't vary by more than 50%
             )
             

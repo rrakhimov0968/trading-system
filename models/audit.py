@@ -14,6 +14,19 @@ class ExecutionResult:
     execution_time: Optional[datetime] = None
     error: Optional[str] = None
     fill_price: Optional[float] = None
+    filled_qty: Optional[float] = None
+    order_status: Optional[str] = None
+
+    def record_submission(self, result: Dict[str, Any]) -> None:
+        self.order_id = result.get("order_id")
+        self.order_status = result.get("status")
+        self.filled_qty = result.get("filled_qty")
+        self.fill_price = result.get("fill_price")
+        self.executed = bool(self.filled_qty and self.filled_qty > 0 and self.fill_price and self.fill_price > 0)
+
+        if self.order_status in {"rejected", "canceled", "expired"}:
+            self.error = f"Broker order {self.order_status}"
+
 
 
 @dataclass

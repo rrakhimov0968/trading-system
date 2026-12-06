@@ -313,7 +313,8 @@ Examples:
                 db_manager=db_manager,
                 days=7,
                 symbol=args.symbol,
-                limit=10
+                limit=10,
+                executed_only=not args.include_failed
             )
         except Exception as e:
             print(f"   (Could not check recent trades: {e})")
@@ -325,7 +326,8 @@ Examples:
             for trade in recent_trades[:5]:  # Show first 5
                 ts = trade.timestamp.strftime("%Y-%m-%d %H:%M:%S") if trade.timestamp else "N/A"
                 action_str = trade.action.value if trade.action else "N/A"
-                print(f"   • {ts} | {trade.symbol} | {action_str} | {trade.strategy_name or 'N/A'}")
+                status = "EXECUTED" if trade.executed else "FAILED"
+                print(f"   • {ts} | {trade.symbol} | {action_str} | {trade.strategy_name or 'N/A'} | {status}")
             print(f"\n   💡 Tip: Use 'python query_recent_trades.py' to see all recent trades")
         else:
             print(f"   ❌ No trades found in the database at all.")

@@ -96,8 +96,8 @@ class StrategyBacktester:
         if hasattr(self.engine, 'debug_signals'):
             self.engine.debug_signals(price_data, entries, exits)
         
-        # Run backtest
-        portfolio = self.engine.run_backtest(price_data, entries, exits)
+        # Run backtest with strategy config for ATR stops
+        portfolio = self.engine.run_backtest(price_data, entries, exits, strategy_config=self.strategy_config)
         
         # Analyze results
         if per_symbol:

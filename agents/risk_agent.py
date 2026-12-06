@@ -1,4 +1,5 @@
 """Risk management agent for enforcing risk rules and position sizing."""
+import os
 from typing import List, Optional, Dict, Any
 import pandas as pd
 import numpy as np
@@ -37,10 +38,15 @@ class RiskAgent(BaseAgent):
         self.max_daily_loss = float(self.config.__dict__.get('risk_max_daily_loss', 0.05))  # 5%
         self.min_confidence = float(self.config.__dict__.get('risk_min_confidence', 0.3))  # Minimum confidence
         self.max_qty = int(self.config.__dict__.get('risk_max_qty', 1000))  # Maximum shares per trade
+        # New buys stop once open exposure reaches this fraction of equity.
+        self.max_gross_exposure = float(os.getenv("RISK_MAX_GROSS_EXPOSURE", "1.0"))
         
         # Account balance (will be fetched from ExecutionAgent)
         self._account_balance: Optional[float] = None
-        self._current_daily_loss: float = 0.0  # In production, track via DB
+        self._execution_agent = None
+        # Kept so older callers can still reset it. It is not a trading gate:
+        # planned risk used to be added here and then blocked sells.
+        self._current_daily_loss: float = 0.0
         
         # Optional LLM advisor (OpenAI or Claude)
         self.use_llm_advisor = self.config.__dict__.get('risk_use_llm_advisor', False)
@@ -131,6 +137,7 @@ class RiskAgent(BaseAgent):
             self._buying_power = self._account_balance
             self.log_info(f"Using default account balance: ${self._account_balance:,.2f}")
         
+        self._execution_agent = execution_agent
         approved_signals = []
         
         for signal in signals:
@@ -140,6 +147,18 @@ class RiskAgent(BaseAgent):
                     self.log_debug(f"Skipping HOLD signal for {signal.symbol}")
                     signal.approved = True  # HOLD signals are automatically approved
                     approved_signals.append(signal)
+                    continue
+
+                # An exit is not a new risk. Confidence, the per-trade cap, and
+                # the exposure cap must not be able to hold a position open.
+                if signal.action == SignalAction.SELL:
+                    signal.approved = True
+                    signal.qty = None  # the executor sells whatever the broker reports
+                    signal.risk_amount = 0.0
+                    approved_signals.append(signal)
+                    self.log_info(
+                        f"Exit for {signal.symbol} approved with no risk gate"
+                    )
                     continue
                 
                 # Enforce risk rules
@@ -282,7 +301,7 @@ class RiskAgent(BaseAgent):
                 position_value = min(position_value, max(float(buying_power), 0.0))
             
             # Calculate quantity (round down to avoid over-allocation)
-            qty = int(position_value / signal.price)
+            qty = min(int(position_value / signal.price), self.max_qty)
             
             if qty < 1:
                 raise RiskCheckError(
@@ -367,9 +386,10 @@ class RiskAgent(BaseAgent):
         
         # Clamp to reasonable bounds (only for risk-based sizing)
         if not use_equal_weight:
-            qty = max(1, min(int(qty), self.max_qty))
-            # Recalculate actual risk with integer qty
+            qty = min(int(qty), self.max_qty)
             actual_risk_amount = qty * stop_distance
+            if qty < 1:
+                raise RiskCheckError("One share would exceed the available risk budget")
         
         # Validate against max risk per trade (Rule 2)
         if actual_risk_amount > max_risk_absolute:
@@ -384,8 +404,8 @@ class RiskAgent(BaseAgent):
                 }
             )
         
-        # Realized session loss. This reads broker equity against the day's open,
-        # including after a restart. The in-memory counter below is additional.
+        # Preliminary loss check against the locally observed equity baseline.
+        # This is the daily-loss gate. It applies to new buys only.
         if signal.action == SignalAction.BUY and getattr(self, "_enforce_session_loss", False):
             from core.session_risk import buys_blocked
             blocked, block_reason = buys_blocked(self._account_balance, self.max_daily_loss)
@@ -395,21 +415,17 @@ class RiskAgent(BaseAgent):
                     correlation_id=self._correlation_id,
                 )
 
-        # Validate against daily loss limit (Rule 3)
-        max_daily_loss_absolute = self.max_daily_loss * self._account_balance
-        potential_daily_loss = self._current_daily_loss + actual_risk_amount
-        
-        if potential_daily_loss > max_daily_loss_absolute:
-            raise RiskCheckError(
-                f"Would exceed daily loss limit: ${potential_daily_loss:.2f} > ${max_daily_loss_absolute:.2f} "
-                f"(current daily loss: ${self._current_daily_loss:.2f})",
-                correlation_id=self._correlation_id,
-                details={
-                    "potential_daily_loss": potential_daily_loss,
-                    "max_daily_loss": max_daily_loss_absolute,
-                    "current_daily_loss": self._current_daily_loss
-                }
-            )
+        if signal.action == SignalAction.BUY and self._execution_agent is not None and signal.price:
+            exposure = self._open_exposure()
+            order_notional = float(qty) * float(signal.price)
+            cap = self._account_balance * self.max_gross_exposure
+            if exposure + order_notional > cap + 0.01:
+                raise RiskCheckError(
+                    f"Would exceed gross exposure cap: ${exposure + order_notional:,.2f} "
+                    f"> ${cap:,.2f} ({self.max_gross_exposure:.0%} of equity)",
+                    correlation_id=self._correlation_id,
+                    details={"exposure": exposure, "order_notional": order_notional, "cap": cap},
+                )
         
         # Set signal properties
         signal.qty = qty
@@ -421,9 +437,6 @@ class RiskAgent(BaseAgent):
                 signal.stop_loss = signal.price - stop_distance
             elif signal.action == SignalAction.SELL:
                 signal.stop_loss = signal.price + stop_distance
-        
-        # Track daily loss (in production, persist to DB)
-        self._current_daily_loss += actual_risk_amount
         
         # Optional LLM advisor for sizing rationale
         if self.use_llm_advisor and self.llm_client:
@@ -451,7 +464,7 @@ Signal Details:
 - Action: {signal.action.value}
 - Confidence: {signal.confidence:.2f}
 - Strategy: {signal.strategy_name}
-- Price: ${signal.price:.2f if signal.price else 'N/A'}
+- Price: {signal.price}
 
 Rejection Reason: {reason}
 
@@ -511,7 +524,7 @@ Signal Details:
 - Quantity: {signal.qty} shares
 - Risk Amount: ${risk_amount:.2f}
 - Stop Distance: ${stop_distance:.2f}
-- Price: ${signal.price:.2f if signal.price else 'N/A'}
+- Price: {signal.price}
 
 Risk Context:
 - Account Balance: ${self._account_balance:,.2f}
@@ -546,6 +559,33 @@ Provide brief assessment of the position sizing (1-2 sentences)."""
         except Exception as e:
             self.log_debug(f"LLM sizing advice failed: {e}")
     
+    def _open_exposure(self) -> float:
+        """Gross market value of all held positions until the SELL actually fills."""
+        try:
+            positions = list(self._execution_agent.get_positions() or [])
+        except Exception as e:
+            raise RiskCheckError(
+                f"Could not read positions for the exposure cap: {e}",
+                correlation_id=self._correlation_id,
+            ) from e
+
+        total = 0.0
+        for position in positions:
+            market_value = getattr(position, "market_value", None)
+            try:
+                total += abs(float(market_value))
+                continue
+            except (TypeError, ValueError):
+                pass
+            try:
+                total += abs(float(position.qty) * float(position.current_price))
+            except (TypeError, ValueError, AttributeError) as e:
+                raise RiskCheckError(
+                    f"Unreadable position while checking exposure: {e}",
+                    correlation_id=self._correlation_id,
+                ) from e
+        return total
+
     def reset_daily_loss(self) -> None:
         """Reset daily loss tracking (call at start of trading day)."""
         self.log_info(f"Resetting daily loss: {self._current_daily_loss:.2f} → 0.0")

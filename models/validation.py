@@ -1,4 +1,5 @@
 """Validation utilities for trading models."""
+import math
 import re
 from typing import Optional
 from utils.exceptions import ValidationError
@@ -46,7 +47,7 @@ def validate_quantity(qty: int) -> int:
     Raises:
         ValidationError: If quantity is invalid
     """
-    if qty <= 0:
+    if isinstance(qty, bool) or not math.isfinite(qty) or qty <= 0:
         raise ValidationError(f"Quantity must be positive, got {qty}")
     
     if qty > 1000000:  # Reasonable upper bound
@@ -88,6 +89,8 @@ def validate_price(price: float, allow_zero: bool = False) -> float:
     Raises:
         ValidationError: If price is invalid
     """
+    if isinstance(price, bool) or not math.isfinite(price):
+        raise ValidationError("Price must be finite")
     if not allow_zero and price <= 0:
         raise ValidationError(f"Price must be positive, got {price}")
     

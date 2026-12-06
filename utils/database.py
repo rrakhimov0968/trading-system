@@ -63,6 +63,16 @@ class TradeHistory(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class BrokerOrderState(Base):
+    """Broker status and cumulative fill state for an acknowledged order."""
+    __tablename__ = "broker_order_state"
+
+    order_id = Column(String, primary_key=True)
+    status = Column(String, nullable=False)
+    filled_qty = Column(Float)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class EquityCurve(Base):
     """Equity curve tracking table."""
     __tablename__ = 'equity_curve'
@@ -201,32 +211,11 @@ class DatabaseManager:
         self.db_config = config.database
         
         if not self.db_config:
-            logger.warning("No database configuration found. Using default SQLite.")
-            # Use default SQLite database in project root
-            default_db_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "trading_system.db"
-            )
-            db_url = f"sqlite:///{default_db_path}"
+            self.db_config = DatabaseConfig.from_env()
+            db_url = self.db_config.url
         else:
             db_url = self.db_config.url
             
-            # Check if PostgreSQL URL but psycopg2 not available - fallback to SQLite
-            if db_url.startswith("postgresql://") or db_url.startswith("postgres://"):
-                try:
-                    import psycopg2  # noqa: F401
-                except ImportError:
-                    logger.warning(
-                        f"PostgreSQL URL configured but psycopg2 not installed. "
-                        f"Falling back to SQLite: {db_url} → trading_system.db"
-                    )
-                    # Use default SQLite database in project root
-                    default_db_path = os.path.join(
-                        os.path.dirname(os.path.dirname(__file__)),
-                        "trading_system.db"
-                    )
-                    db_url = f"sqlite:///{default_db_path}"
-        
         # Create engine
         # SQLite doesn't support pool_size and max_overflow
         engine_kwargs = {
@@ -241,21 +230,11 @@ class DatabaseManager:
         
         try:
             self.engine = create_engine(db_url, **engine_kwargs)
-        except Exception as e:
-            # If engine creation fails (e.g., missing driver), fallback to SQLite
-            logger.error(f"Failed to create database engine for {db_url}: {e}")
-            logger.warning("Falling back to SQLite database")
-            default_db_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "trading_system.db"
-            )
-            db_url = f"sqlite:///{default_db_path}"
-            engine_kwargs = {
-                "echo": False,
-                "pool_pre_ping": True
-            }
-            self.engine = create_engine(db_url, **engine_kwargs)
-        
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not initialize database at {_redact_db_url(db_url)} ({type(exc).__name__})"
+            ) from None
+
         # Create session factory
         self.Session = sessionmaker(bind=self.engine)
         
@@ -311,19 +290,29 @@ class DatabaseManager:
         try:
             with self.session() as session:
                 # Extract execution details if available
-                fill_price = signal.price
+                fill_price = None
+                quantity = signal.qty
                 order_id = None
                 executed = False
                 execution_time = None
                 error = None
                 
                 if execution_result:
-                    fill_price = execution_result.fill_price or signal.price
+                    fill_price = execution_result.fill_price
+                    if execution_result.order_status is not None:
+                        quantity = execution_result.filled_qty if execution_result.executed else None
                     order_id = execution_result.order_id
                     executed = execution_result.executed
                     execution_time = execution_result.execution_time or datetime.utcnow()
                     error = execution_result.error
                 
+                if order_id and execution_result.order_status:
+                    session.merge(BrokerOrderState(
+                        order_id=str(order_id),
+                        status=execution_result.order_status,
+                        filled_qty=execution_result.filled_qty,
+                    ))
+
                 # Extract quantitative metrics (if available in signal)
                 sharpe = getattr(signal, 'sharpe', None)
                 drawdown = getattr(signal, 'drawdown', None)
@@ -342,7 +331,7 @@ class DatabaseManager:
                     existing_trade.symbol = signal.symbol
                     existing_trade.action = signal.action
                     existing_trade.strategy_name = signal.strategy_name
-                    existing_trade.qty = signal.qty
+                    existing_trade.qty = quantity
                     existing_trade.price = signal.price
                     existing_trade.fill_price = fill_price
                     existing_trade.stop_loss = signal.stop_loss
@@ -367,7 +356,7 @@ class DatabaseManager:
                         symbol=signal.symbol,
                         action=signal.action,
                         strategy_name=signal.strategy_name,
-                        qty=signal.qty,
+                        qty=quantity,
                         price=signal.price,
                         fill_price=fill_price,
                         stop_loss=signal.stop_loss,
@@ -398,6 +387,38 @@ class DatabaseManager:
             logger.exception(f"Failed to log trade: {e}")
             raise
     
+    def reconcile_order_fills(self, execution_agent) -> None:
+        terminal = {"filled", "canceled", "expired", "rejected", "replaced"}
+        with self.session() as session:
+            pending = [
+                row.order_id for row in session.query(BrokerOrderState)
+                .filter(~BrokerOrderState.status.in_(terminal))
+                .order_by(BrokerOrderState.updated_at)
+                .limit(50)
+            ]
+        for order_id in pending:
+            try:
+                result = execution_agent.order_result(execution_agent.client.get_order_by_id(order_id))
+                with self.session() as session:
+                    state = session.get(BrokerOrderState, order_id)
+                    trade = session.query(TradeHistory).filter_by(order_id=order_id).first()
+                    if not state or not trade or state.status in terminal:
+                        continue
+                    filled_qty = result.get("filled_qty") or 0
+                    price = result.get("fill_price")
+                    if filled_qty < (state.filled_qty or 0) or (filled_qty > 0 and not price):
+                        continue
+                    state.status = result["status"] or state.status
+                    state.filled_qty = filled_qty
+                    state.updated_at = datetime.utcnow()
+                    if filled_qty > 0:
+                        trade.executed = True
+                        trade.qty = filled_qty
+                        trade.fill_price = price
+                        trade.execution_time = datetime.utcnow()
+            except Exception:
+                logger.exception("Could not reconcile broker order %s", order_id)
+
     def log_iteration(self, iteration_summary: IterationSummary) -> str:
         """
         Log an iteration summary to the database.

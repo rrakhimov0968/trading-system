@@ -190,3 +190,28 @@ print(f'\nPaper Trading Mode: {\"✅ ENABLED\" if paper_mode else \"⚠️  DISA
 
 Once all API keys are configured in `.env`, your system is **100% ready** for Alpaca paper trading!
 
+
+## Guarded paper session
+
+Keep the paper environment paired with the Alpaca paper endpoint. Use one
+orchestrator and an isolated paper account, database, and state directory.
+Keep `ALLOW_LIVE_TRADING` unset. For the first supervised session, use
+whole-share entries and leave tiering, scanner-driven selection, and the news
+veto disabled unless separately exercised with representative fixtures.
+
+New entries use price-bounded day limit orders. Whole-share entries request
+a linked stop. Fractional entries depend on the stop watchdog. A submission
+acknowledgment is not a fill. Check broker order status, filled quantity, and
+the stop's status and covered quantity independently in the paper account.
+
+`EMERGENCY_STOP` halts new entries. The watchdog remains active during regular
+hours and the loop requests cancellation of its working entries. Confirm those
+cancellations at the broker. Stop-management failures and unknown submissions
+require operator attention. Keep the intent state files until the corresponding
+broker orders and positions have been reconciled.
+
+Run the offline order and risk gate before the supervised session.
+
+```sh
+TRADING_OFFLINE_TESTS=true python -m pytest tests/test_entry_guard.py tests/test_live_safety.py tests/test_execution_agent.py tests/test_paper_blockers.py tests/test_risk_agent.py tests/test_clean_architecture.py
+```

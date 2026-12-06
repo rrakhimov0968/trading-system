@@ -29,8 +29,8 @@ class LogLevel(str, Enum):
 @dataclass
 class AlpacaConfig:
     """Alpaca API configuration."""
-    api_key: str
-    secret_key: str
+    api_key: str = field(repr=False)
+    secret_key: str = field(repr=False)
     base_url: Optional[str] = None
     paper: bool = True
     
@@ -59,7 +59,7 @@ class AlpacaConfig:
 class LLMConfig:
     """LLM provider configuration."""
     provider: str  # "openai", "anthropic", "groq"
-    api_key: str
+    api_key: str = field(repr=False)
     model: Optional[str] = None
     base_url: Optional[str] = None
     max_tokens: int = 4096
@@ -124,7 +124,7 @@ class LLMConfig:
 @dataclass
 class DatabaseConfig:
     """Database configuration."""
-    url: str
+    url: str = field(repr=False)
     echo: bool = False
     pool_size: int = 5
     max_overflow: int = 10
@@ -163,7 +163,7 @@ class DataProvider(str, Enum):
 class DataProviderConfig:
     """Data provider configuration."""
     provider: DataProvider
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     base_url: Optional[str] = None
     rate_limit_per_minute: int = 200  # Default rate limit
     cache_ttl_seconds: int = 60  # Cache TTL in seconds
@@ -271,9 +271,8 @@ class AppConfig:
             os.getenv("LOG_LEVEL", "INFO").upper()
         )
         
-        # Determine data provider (priority: Polygon > Alpaca > Yahoo)
+        # Alpaca and Yahoo are the supported providers.
         data_provider = (
-            DataProviderConfig.polygon_from_env() or
             DataProviderConfig.alpaca_from_env() or
             DataProviderConfig.yahoo_from_env()
         )

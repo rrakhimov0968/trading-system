@@ -78,7 +78,7 @@ class SignalValidator:
         # Check age if provided
         age_hours = None
         if scan_timestamp:
-            age = datetime.now() - scan_timestamp
+            age = datetime.now(tz=scan_timestamp.tzinfo) - scan_timestamp
             age_hours = age.total_seconds() / 3600
             
             if age_hours > self.max_signal_age_hours:
@@ -161,7 +161,8 @@ class SignalValidator:
                     scanner_data['scan_timestamp']
                 )
             except Exception as e:
-                logger.warning(f"⚠️  Failed to parse timestamp: {e}")
+                logger.warning(f"Failed to parse scanner timestamp: {e}")
+                return ValidationResult(valid=False, reason="Invalid scanner timestamp", current_price=current_price)
         
         return self.validate_price_freshness(
             symbol,

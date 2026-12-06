@@ -341,8 +341,8 @@ class QuantAgent(BaseAgent):
         prompt = f"""Review quantitative validation for {signal.symbol}:
 
 - Mean Return: {mean_return:.4f}
-- Max VIF: {max_vif:.2f if max_vif else 'N/A'}
-- Volatility Ratio: {vol_ratio:.2f if vol_ratio else 'N/A'}
+- Max VIF: {max_vif}
+- Volatility Ratio: {vol_ratio}
 - Current Confidence: {signal.confidence:.2f}
 
 Flag any statistical anomalies or concerns."""

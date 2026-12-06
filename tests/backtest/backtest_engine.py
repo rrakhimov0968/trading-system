@@ -286,8 +286,8 @@ class BacktestEngine:
             ohlc_dict = {metric.lower(): {} for metric in ['Open', 'High', 'Low', 'Close', 'Volume']}
             
             for symbol, df in data_frames.items():
-                # Reindex to align all dates, forward-fill missing values
-                reindexed = df.reindex(all_dates, method='ffill')
+                # Keep original observations for signal and execution eligibility.
+                reindexed = df.reindex(all_dates)
                 
                 # DataAgent returns lowercase column names: 'open', 'high', 'low', 'close', 'volume'
                 # Handle both lowercase and uppercase
@@ -319,12 +319,8 @@ class BacktestEngine:
                 if dict_data
             }
             
-            # Handle data gaps: forward-fill and drop NaNs
-            price_data = price_data.ffill().dropna(axis=1)  # Drop columns (symbols) with all NaN
-            
-            # Clean OHLC data
-            for metric in self.ohlc_data.keys():
-                self.ohlc_data[metric] = self.ohlc_data[metric].ffill().dropna(axis=1)
+            # Carry valuations across gaps, but do not fabricate OHLC observations.
+            price_data = price_data.dropna(axis=1, how="all").ffill()
             
             logger.info(f"✅ Fetched {len(price_data)} days of data for {len(price_data.columns)} symbols")
             
@@ -368,7 +364,10 @@ class BacktestEngine:
             logger.info(f"Generating signals for {symbol}...")
             
             # Get symbol data
-            symbol_close = price_data[symbol].dropna()
+            observed = (getattr(self, "ohlc_data", None) or {}).get("close")
+            symbol_close = (observed[symbol] if isinstance(observed, pd.DataFrame)
+                            and symbol in observed else price_data[symbol])
+            symbol_close = symbol_close.reindex(price_data.index).dropna()
             
             if len(symbol_close) < 30:  # Minimum bars needed
                 logger.warning(f"Insufficient data for {symbol}: {len(symbol_close)} bars")
@@ -423,6 +422,7 @@ class BacktestEngine:
                 
                 # Track position state and entry price for risk management
                 in_position = False
+                pending_entry = False
                 entry_price = 0.0
                 entry_timestamp = None
                 position_key = None  # Track unique position for trailing stop
@@ -458,6 +458,13 @@ class BacktestEngine:
                     # Get current bar
                     current_bar = bars[i]
                     current_price = current_bar.close
+                    if pending_entry:
+                        pending_entry = False
+                        in_position = True
+                        entry_price = current_bar.open * (1 + self.slippage)
+                        entry_timestamp = current_bar.timestamp
+                        position_key = f"{symbol}_{entry_timestamp.isoformat()}"
+                        self._highest_price_tracking[position_key] = entry_price
                     
                     # Create market data up to current point
                     current_market_data = MarketData(
@@ -478,11 +485,8 @@ class BacktestEngine:
                         # Update highest price since entry using bar high (not just close)
                         bar_high = float(getattr(current_bar, "high", current_price) or current_price)
                         bar_low = float(getattr(current_bar, "low", current_price) or current_price)
-                        if bar_high > self._highest_price_tracking[position_key]:
-                            self._highest_price_tracking[position_key] = bar_high
-                            highest_price = bar_high
-                        else:
-                            highest_price = self._highest_price_tracking[position_key]
+                        highest_price = self._highest_price_tracking[position_key]
+                        self._highest_price_tracking[position_key] = max(highest_price, bar_high)
 
                         # Check 1: Fixed stop-loss against bar low so intraday breaches are caught
                         if stop_loss_pct and bar_low <= entry_price * (1 - stop_loss_pct):
@@ -549,14 +553,7 @@ class BacktestEngine:
                             if fill_time is None:
                                 continue
                             signal_data.append((fill_time, SignalAction.BUY))
-                            in_position = True
-                            entry_price = current_price
-                            entry_timestamp = current_bar.timestamp
-                            position_key = f"{symbol}_{entry_timestamp.isoformat()}"
-                            # Initialize highest price tracking
-                            self._highest_price_tracking[position_key] = entry_price
-                            if i < min_bars + 10:
-                                logger.debug(f"  {current_bar.timestamp}: BUY at ${entry_price:.2f} (entering position)")
+                            pending_entry = True
                         elif signal == SignalAction.SELL and in_position:
                             fill_time = _execution_time(i)
                             if fill_time is None:
@@ -598,17 +595,9 @@ class BacktestEngine:
                     elif signal == SignalAction.SELL:
                         exits.loc[timestamp, symbol] = True
                 
-                # CRITICAL: If we end in a position, add a final exit at the last bar
-                if in_position:
-                    last_timestamp = bars[-1].timestamp
-                    exits.loc[last_timestamp, symbol] = True
-                    final_price = bars[-1].close
-                    final_gain = (final_price / entry_price - 1) * 100 if entry_price > 0 else 0
-                    logger.info(f"{symbol}: Added final exit at {last_timestamp} (position was still open, entry: ${entry_price:.2f}, final: ${final_price:.2f}, gain: {final_gain:.2f}%)")
-                    # Clean up tracking
-                    if position_key and position_key in self._highest_price_tracking:
-                        del self._highest_price_tracking[position_key]
-                
+                if position_key:
+                    self._highest_price_tracking.pop(position_key, None)
+
             except Exception as e:
                 logger.exception(f"Error generating signals for {symbol}: {e}")
                 continue
@@ -687,42 +676,13 @@ class BacktestEngine:
                 first_exit = exits[symbol][exits[symbol]].index[0]
                 print(f"{symbol} first exit: {first_exit}")
         
-        # Calculate ATR-based stop loss if risk management enabled
-        # ATR stop loss: 1.2-1.5x ATR below entry price
-        sl_stop = None
-        if self.enable_risk_management:
-            atr_multiplier = strategy_config.get('atr_stop_multiplier', 1.2) if strategy_config else 1.2
-            
-            # ATR percent known at the previous bar, one series per symbol.
-            # A single width taken from the last bar would leak the future into early trades.
-            atr_stops = {}
-            for symbol in price_data.columns:
-                try:
-                    # Get OHLC data for ATR calculation
-                    if hasattr(self, 'ohlc_data') and self.ohlc_data:
-                        high = self.ohlc_data.get('high', {}).get(symbol)
-                        low = self.ohlc_data.get('low', {}).get(symbol)
-                        close = price_data[symbol]
-                        
-                        if high is not None and low is not None and close is not None:
-                            from core.strategies.indicators import calculate_atr
-                            atr = calculate_atr(high, low, close, period=14)
-                            atr_pct = ((atr * atr_multiplier) / close).shift(1)
-                            atr_pct = atr_pct.clip(lower=0.005, upper=0.10)
-                            atr_stops[symbol] = atr_pct
-                except Exception as e:
-                    logger.warning(f"Failed to calculate ATR stop for {symbol}: {e}")
-            
-            if atr_stops:
-                sl_stop = pd.DataFrame(atr_stops).reindex(price_data.index)
-                fallback = strategy_config.get('stop_loss_pct', self.default_stop_loss_pct) if strategy_config else self.default_stop_loss_pct
-                sl_stop = sl_stop.fillna(fallback)
-                logger.info("Using prior-bar ATR stop loss series")
-            else:
-                # Fall back to fixed percentage stop from config
-                sl_stop = strategy_config.get('stop_loss_pct', self.default_stop_loss_pct) if strategy_config else self.default_stop_loss_pct
-                logger.info(f"Using fixed stop loss: {sl_stop:.2%} (ATR calculation failed)")
-        
+        # Generated exits already include the stop logic. Fill at the next
+        # available open and use close prices for mark-to-market valuation.
+        open_prices = (getattr(self, "ohlc_data", None) or {}).get("open")
+        execution_prices = price_data
+        if isinstance(open_prices, pd.DataFrame):
+            execution_prices = open_prices.reindex_like(price_data).combine_first(price_data)
+
         # Infer bar frequency from index instead of hardcoding '1D'
         inferred_freq = '1D'
         if isinstance(price_data.index, pd.DatetimeIndex) and len(price_data.index) >= 3:
@@ -732,7 +692,7 @@ class BacktestEngine:
                 if hours <= 1.5:
                     inferred_freq = '1h'
 
-        # Run VectorBT backtest with prior-bar ATR stop loss and realistic slippage
+        # VectorBT owns fills and valuation.
         portfolio = vbt.Portfolio.from_signals(
             price_data,
             entries,
@@ -740,7 +700,7 @@ class BacktestEngine:
             init_cash=self.initial_cash,
             fees=self.commission,
             slippage=self.slippage,
-            sl_stop=sl_stop,
+            price=execution_prices,
             freq=inferred_freq
         )
         
@@ -938,68 +898,13 @@ class BacktestEngine:
                                 if trades_df is not None and 'Column' in trades_df.columns:
                                     # Get column index for this symbol
                                     try:
-                                        # Get price_data from portfolio wrapper if not provided
-                                        if price_data is None and hasattr(portfolio, 'wrapper') and hasattr(portfolio.wrapper, 'columns'):
-                                            price_data_cols = portfolio.wrapper.columns
-                                        elif price_data is not None:
-                                            price_data_cols = price_data.columns
-                                        else:
-                                            price_data_cols = None
-                                        
-                                        if price_data_cols is not None and symbol in price_data_cols:
-                                            col_idx = price_data_cols.get_loc(symbol)
-                                            symbol_trades = trades_df[trades_df['Column'] == col_idx]
-                                        else:
-                                            # Symbol not found, use all trades as fallback
-                                            col_idx = None
-                                            symbol_trades = None
-                                        
-                                        if symbol_trades is not None and len(symbol_trades) > 0:
-                                            total_trades = len(symbol_trades)
-                                            
-                                            # Calculate win rate
-                                            winning_trades = (symbol_trades['PnL'] > 0).sum() if 'PnL' in symbol_trades.columns else 0
-                                            win_rate = (winning_trades / total_trades) * 100
-                                            # Get average return from PnL or Return column
-                                            if 'Return' in symbol_trades.columns:
-                                                avg_trade_return = float(symbol_trades['Return'].mean()) * 100
-                                            elif 'PnL' in symbol_trades.columns and 'Size' in symbol_trades.columns:
-                                                # Calculate return from PnL / Size
-                                                avg_trade_return = float((symbol_trades['PnL'] / symbol_trades['Size']).mean()) * 100 if (symbol_trades['Size'] != 0).any() else 0.0
-                                            else:
-                                                avg_trade_return = 0.0
-                                        else:
-                                            # No trades for this symbol, use all trades as fallback
-                                            total_trades = len(trades_df) if trades_df is not None else 0
-                                            if total_trades > 0:
-                                                try:
-                                                    win_rate_val = trades.win_rate()
-                                                    if isinstance(win_rate_val, pd.Series):
-                                                        win_rate = float(win_rate_val.iloc[0]) * 100 if len(win_rate_val) > 0 else 0.0
-                                                    else:
-                                                        win_rate = float(win_rate_val) * 100
-                                                except (ValueError, TypeError, AttributeError):
-                                                    win_rate = 0.0
-                                                # Calculate avg return from trades_df
-                                                if 'Return' in trades_df.columns:
-                                                    avg_trade_return = float(trades_df['Return'].mean()) * 100
-                                                elif 'PnL' in trades_df.columns and 'Size' in trades_df.columns:
-                                                    avg_trade_return = float((trades_df['PnL'] / trades_df['Size']).mean()) * 100 if (trades_df['Size'] != 0).any() else 0.0
-                                                else:
-                                                    avg_trade_return = 0.0
-                                    except (KeyError, ValueError) as e:
-                                        # Symbol not found in columns, use all trades
-                                        logger.debug(f"Symbol {symbol} not found in price_data columns, using all trades: {e}")
-                                        total_trades = len(trades_df) if trades_df is not None else 0
-                                        if total_trades > 0:
-                                            win_rate = float(trades.win_rate()) * 100
-                                            # Calculate avg return from trades_df
-                                            if 'Return' in trades_df.columns:
-                                                avg_trade_return = float(trades_df['Return'].mean()) * 100
-                                            elif 'PnL' in trades_df.columns and 'Size' in trades_df.columns:
-                                                avg_trade_return = float((trades_df['PnL'] / trades_df['Size']).mean()) * 100 if (trades_df['Size'] != 0).any() else 0.0
-                                            else:
-                                                avg_trade_return = 0.0
+                                        symbol_trades = trades_df[trades_df["Column"] == symbol]
+                                        total_trades = len(symbol_trades)
+                                        if total_trades:
+                                            win_rate = 100 * (symbol_trades["PnL"] > 0).mean()
+                                            avg_trade_return = 100 * symbol_trades["Return"].mean()
+                                    except (KeyError, ValueError, TypeError) as e:
+                                        logger.warning("Could not calculate trades for %s: %s", symbol, e)
                                 else:
                                     # No records_readable or Column column, use trades directly
                                     total_trades = len(trades) if trades is not None else 0

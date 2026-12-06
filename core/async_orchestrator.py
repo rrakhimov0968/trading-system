@@ -1,5 +1,6 @@
 """Async event-driven orchestration for the trading system."""
 import asyncio
+import time
 import signal
 import sys
 import json
@@ -111,6 +112,7 @@ class AsyncTradingSystemOrchestrator:
             # Initialize database manager for position context
             from utils.database import DatabaseManager
             db_manager = DatabaseManager(config=config)
+            self.db_manager = db_manager
             
             # Initialize PositionManager for stop-loss management
             self.position_manager = PositionManager(
@@ -164,6 +166,7 @@ class AsyncTradingSystemOrchestrator:
         
         # Store iteration state
         self._current_iteration_data: Dict[str, Any] = {}
+        self._pipeline_lock = asyncio.Lock()
         self._iteration_complete_event = asyncio.Event()
     
     def get_monitoring_metrics(self) -> Dict[str, Any]:
@@ -252,7 +255,7 @@ class AsyncTradingSystemOrchestrator:
                 return False
 
             # Check 1: Equity hasn't dropped more than 20% from initial
-            initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "100000"))
+            initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "0"))
             if initial_equity > 0:
                 current_drawdown = (initial_equity - equity) / initial_equity
                 
@@ -395,6 +398,7 @@ class AsyncTradingSystemOrchestrator:
             await self.event_bus.publish('signals_ready', signals)
         except Exception as e:
             logger.exception(f"Error in StrategyAgent: {e}")
+            self._current_iteration_data["error"] = f"StrategyAgent: {e}"
             await self.event_bus.publish('signals_ready', [])
     
     async def _handle_signals_ready(self, signals: List[TradingSignal]) -> None:
@@ -415,6 +419,7 @@ class AsyncTradingSystemOrchestrator:
             await self.event_bus.publish('validated_ready', validated_signals)
         except Exception as e:
             logger.exception(f"Error in QuantAgent: {e}. Refusing to execute unvalidated signals.")
+            self._current_iteration_data["error"] = f"QuantAgent: {e}"
             await self.event_bus.publish('validated_ready', [])
     
     async def _handle_validated_ready(self, signals: List[TradingSignal]) -> None:
@@ -434,6 +439,7 @@ class AsyncTradingSystemOrchestrator:
             await self.event_bus.publish('approved_ready', approved_signals)
         except Exception as e:
             logger.exception(f"Error in RiskAgent: {e}. Refusing to execute.")
+            self._current_iteration_data["error"] = f"RiskAgent: {e}"
             await self.event_bus.publish('approved_ready', [])
     
     async def _handle_approved_ready(self, signals: List[TradingSignal]) -> None:
@@ -444,6 +450,8 @@ class AsyncTradingSystemOrchestrator:
             if account and hasattr(account, 'equity'):
                 current_equity = float(account.equity)
                 self.circuit_breaker.check_equity_drop(current_equity)
+                from core.equity_log import record_equity
+                record_equity(getattr(self, "db_manager", None), account)
                 # Track equity for monitoring
                 self.monitoring_metrics["recent_equity_values"].append({
                     "timestamp": datetime.now(),
@@ -563,84 +571,6 @@ class AsyncTradingSystemOrchestrator:
                         ))
                         continue
                     
-                    # NEW: Tier exposure check (CRITICAL - prevents drift)
-                    if self.tier_tracker and tier_exposures and account_value:
-                        tier = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                        if tier:
-                            # Estimate proposed position value (will be recalculated with actual sizing)
-                            proposed_value = (signal.qty or 0) * (signal.price or 0)
-                            if proposed_value == 0:
-                                # Get current price for estimation
-                                try:
-                                    from agents.data_agent import DataAgent
-                                    market_data_dict = await self.data_agent.process_async([signal.symbol], limit=1)
-                                    if signal.symbol in market_data_dict and market_data_dict[signal.symbol].bars:
-                                        current_price = market_data_dict[signal.symbol].bars[-1].close
-                                        proposed_value = (signal.qty or 0) * current_price
-                                except:
-                                    pass
-                            
-                            # ATOMIC: Reserve exposure (Problem 2 Fix)
-                            approved_tier, tier_reason = self.tier_tracker.reserve_exposure(
-                                tier=tier,
-                                proposed_value=proposed_value,
-                                current_tier_exposure=tier_exposures[tier],
-                                account_value=account_value,
-                                symbol=signal.symbol
-                            )
-                            
-                            if not approved_tier:
-                                logger.warning(
-                                    f"🚫 SKIPPING BUY order for {signal.symbol}: Tier exposure check failed - {tier_reason}",
-                                    extra={
-                                        "symbol": signal.symbol,
-                                        "reason": "tier_exposure",
-                                        "tier": tier,
-                                        "tier_reason": tier_reason
-                                    }
-                                )
-                                execution_results.append(ExecutionResult(
-                                    signal=signal,
-                                    executed=False,
-                                    execution_time=datetime.now(),
-                                    error=f"Tier exposure: {tier_reason}"
-                                ))
-                                continue
-                    
-                    # NEW: Signal freshness check (if using scanner)
-                    if self.signal_validator and scanner_data:
-                        try:
-                            # Get current price
-                            current_price = signal.price
-                            if not current_price:
-                                try:
-                                    market_data_dict = await self.data_agent.process_async([signal.symbol], limit=1)
-                                    if signal.symbol in market_data_dict and market_data_dict[signal.symbol].bars:
-                                        current_price = market_data_dict[signal.symbol].bars[-1].close
-                                except:
-                                    pass
-                            
-                            if current_price:
-                                validation = self.signal_validator.validate_from_scanner_data(
-                                    signal.symbol,
-                                    current_price,
-                                    scanner_data
-                                )
-                                
-                                if not validation.valid:
-                                    logger.warning(
-                                        f"🚫 SKIPPING BUY order for {signal.symbol}: Signal freshness check failed - {validation.reason}"
-                                    )
-                                    execution_results.append(ExecutionResult(
-                                        signal=signal,
-                                        executed=False,
-                                        execution_time=datetime.now(),
-                                        error=f"Signal freshness: {validation.reason}"
-                                    ))
-                                    continue
-                        except Exception as e:
-                            logger.warning(f"Signal freshness check failed for {signal.symbol}: {e}")
-                    
                     # NEW: Tiered position sizing (if enabled)
                     if self.tiered_sizer and account_value:
                         tier = self.symbol_tier_mapping.get(signal.symbol)
@@ -682,11 +612,6 @@ class AsyncTradingSystemOrchestrator:
                                                 "sizing_reason": meta.get('reason')
                                             }
                                         )
-                                        # Release reserved exposure on failure (Problem 2 Fix)
-                                        if self.tier_tracker:
-                                            tier_for_release = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                                            if tier_for_release:
-                                                self.tier_tracker.release_exposure(tier_for_release, proposed_value, signal.symbol)
                                         execution_results.append(ExecutionResult(
                                             signal=signal,
                                             executed=False,
@@ -750,33 +675,6 @@ class AsyncTradingSystemOrchestrator:
                         )
                     signal.qty = sell_qty
 
-                    # A resting protective stop holds these shares at the broker.
-                    # Cancel it first, then sell only what the broker reports as free.
-                    skip_reason = None
-                    try:
-                        sellable = await self._async_process(
-                            self.execution_agent.release_for_exit, signal.symbol
-                        )
-                        if sellable is None:
-                            skip_reason = "Resting stop could not be released; exit not sent"
-                        else:
-                            sellable = float(sellable)
-                            if sellable <= 0:
-                                skip_reason = "Exit already working or position closed"
-                            else:
-                                signal.qty = round(min(sell_qty, sellable), 6)
-                    except Exception as e:
-                        skip_reason = f"Could not release resting stop: {e}"
-                    if skip_reason:
-                        logger.warning(f"🚫 SKIPPING SELL order for {signal.symbol}: {skip_reason}")
-                        execution_results.append(ExecutionResult(
-                            signal=signal,
-                            executed=False,
-                            execution_time=datetime.now(),
-                            error=skip_reason
-                        ))
-                        continue
-                
                 # Optional local-Ollama pre-trade headline risk veto for BUY orders
                 if signal.action == SignalAction.BUY and self.news_veto is not None:
                     veto_result = await self._async_process(self.news_veto.check, signal.symbol)
@@ -784,14 +682,6 @@ class AsyncTradingSystemOrchestrator:
                         logger.warning(
                             f"🚫 SKIPPING BUY for {signal.symbol}: News veto ({veto_result.event_type}) - {veto_result.reason}"
                         )
-                        if self.tier_tracker:
-                            tier_for_release = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                            if tier_for_release:
-                                self.tier_tracker.release_exposure(
-                                    tier_for_release,
-                                    (signal.qty or 0) * (signal.price or 0),
-                                    signal.symbol,
-                                )
                         execution_results.append(ExecutionResult(
                             signal=signal,
                             executed=False,
@@ -800,125 +690,30 @@ class AsyncTradingSystemOrchestrator:
                         ))
                         continue
 
-                # CRITICAL FIX 3: Validate position sizing
-                if signal.action == SignalAction.BUY and signal.qty:
-                    try:
-                        # Account is already fetched earlier in this method
-                        account_check = await self._async_process(self.execution_agent.get_account)
-                        account_value = float(account_check.equity) if hasattr(account_check, 'equity') else float(account_check.cash)
-                        position_value = signal.qty * (signal.price or 0)
-                        
-                        if position_value > account_value * 0.25:  # Max 25% per position
-                            logger.error(
-                                f"🚫 SKIPPING BUY order for {signal.symbol}: "
-                                f"Position size ${position_value:,.2f} exceeds 25% of account "
-                                f"(${account_value:,.2f}). This is a safety check."
-                            )
-                            execution_results.append(ExecutionResult(
-                                signal=signal,
-                                executed=False,
-                                execution_time=datetime.now(),
-                                error=f"Position size too large: ${position_value:,.2f} > ${account_value * 0.25:,.2f}"
-                            ))
-                            continue
-                    except Exception as e:
-                        logger.error(
-                            f"Refusing BUY for {signal.symbol}: position size could not be checked: {e}"
-                        )
-                        execution_results.append(ExecutionResult(
-                            signal=signal,
-                            executed=False,
-                            execution_time=datetime.now(),
-                            error=f"Position size check failed: {e}",
-                        ))
-                        continue
-                
-                order_id = None
-                fill_price = None
-                executed = False
-                error = None
-                
+                execution = ExecutionResult(signal=signal, execution_time=datetime.now())
                 try:
-                    order_request = {
-                        "symbol": signal.symbol,
-                        "quantity": signal.qty or 1,
-                        "side": signal.action.value.lower(),
-                        "order_type": "market"
-                    }
-                    
-                    logger.info(
-                        f"Placing {signal.action.value} order: {signal.qty or 1} shares of {signal.symbol}"
-                    )
-                    
-                    # Fractional fallback owns any whole-share retry. Do not submit again here.
-                    if self.config.enable_fractional_shares and signal.qty and signal.qty != int(signal.qty):
-                        order_side = OrderSide.BUY if signal.action == SignalAction.BUY else OrderSide.SELL
-                        order = await self._async_process(
-                            self.execution_agent.place_order_with_fallback,
-                            signal.symbol,
-                            signal.qty,
-                            order_side,
-                            'market'
-                        )
-                        if not order:
-                            raise Exception("Fractional order was not accepted")
-                        order_id = order.id if hasattr(order, 'id') else str(order)
-                        fill_price = getattr(order, 'filled_avg_price', None) or None
-                        executed = True
-                    else:
-                        result = await self._async_process(self.execution_agent.process, order_request)
-                        order_id = result.get('order_id')
-                        fill_price = result.get('fill_price') or signal.price
-                        executed = True  # Order was placed successfully
-                    
-                    logger.info(
-                        f"✅ Order executed for {signal.symbol}: {order_id or 'N/A'}"
-                    )
-                    
-                    # Update position tracking after successful order
                     if signal.action == SignalAction.BUY:
+                        result = await self._async_process(
+                            self.execution_agent.submit_guarded_entry,
+                            signal.symbol, signal.qty, signal.stop_loss,
+                            lambda: not self.circuit_breaker.is_open(),
+                            scanner_data=scanner_data,
+                        )
+                    else:
+                        result = await self._async_process(
+                            self.execution_agent.submit_guarded_exit, signal.symbol, signal.qty
+                        )
+                    execution.record_submission(result)
+                    if execution.order_id and not execution.error and signal.action == SignalAction.BUY:
                         position_symbols.add(signal.symbol)
-                        # Record order to prevent duplicates within cooldown period
                         self.order_tracker.record_order(signal.symbol)
-                    elif signal.action == SignalAction.SELL:
-                        position_symbols.discard(signal.symbol)
-                        # Clear tracking after SELL so we can buy again later
-                        self.order_tracker.clear_tracking(signal.symbol)
-                    
-                except Exception as e:
-                    error_str = str(e)
-                    logger.exception(
-                        f"Execution failed for {signal.symbol}: {e}",
-                        extra={
-                            "symbol": signal.symbol,
-                            "reason": "execution_error",
-                            "error": str(e),
-                            "action": signal.action.value
-                        }
-                    )
-                    executed = False
-                    error = error_str
-                    
-                    # Release reserved exposure on execution failure (Problem 2 Fix)
-                    if signal.action == SignalAction.BUY and self.tier_tracker:
-                        tier_for_release = self.tier_tracker.get_tier_for_symbol(signal.symbol)
-                        if tier_for_release:
-                            proposed_value = (signal.qty or 0) * (signal.price or 0)
-                            if proposed_value > 0:
-                                self.tier_tracker.release_exposure(tier_for_release, proposed_value, signal.symbol)
-                                logger.info(f"🔓 Released reserved exposure for {signal.symbol} after execution failure")
-                
-                # Create ExecutionResult regardless of success/failure
-                # This ensures all trades are logged to DB
-                execution_results.append(ExecutionResult(
-                    signal=signal,
-                    order_id=order_id,
-                    executed=executed,
-                    execution_time=datetime.now(),
-                    error=error,
-                    fill_price=fill_price
-                ))
-        
+                except Exception as exc:
+                    logger.exception("Order submission failed for %s", signal.symbol)
+                    execution.error = str(exc)
+                    if signal.action == SignalAction.BUY:
+                        self._current_iteration_data["error"] = "One or more entry submissions failed"
+                execution_results.append(execution)
+
         self._current_iteration_data['execution_results'] = execution_results
         await self.event_bus.publish('executed_ready', execution_results)
     
@@ -935,8 +730,8 @@ class AsyncTradingSystemOrchestrator:
                 signals_approved=len([s for s in self._current_iteration_data.get('approved_signals', []) if s.approved]),
                 signals_executed=sum(1 for r in execution_results if r.executed),
                 execution_results=execution_results,
-                errors=[],
-                duration_seconds=0.0
+                errors=[r.error for r in execution_results if r.error],
+                duration_seconds=time.monotonic() - self._iteration_started
             )
             
             report = await self._async_process(
@@ -967,7 +762,8 @@ class AsyncTradingSystemOrchestrator:
                         self.monitoring_metrics["recent_signals"][-100:]
             
             # Mark iteration as successful
-            self.monitoring_metrics["successful_iterations"] += 1
+            metric = "failed_iterations" if iteration_summary.errors else "successful_iterations"
+            self.monitoring_metrics[metric] += 1
             
         except Exception as e:
             logger.exception(f"Error in AuditAgent: {e}")
@@ -1001,21 +797,16 @@ class AsyncTradingSystemOrchestrator:
         
         Uses focus symbols (scanner-driven or all configured) if symbols not provided.
         """
-        # Use focus symbols if not explicitly provided
+        async with self._pipeline_lock:
+            return await self._run_pipeline_iteration(symbols)
+
+    async def _run_pipeline_iteration(self, symbols: Optional[List[str]]) -> Dict[str, Any]:
         if symbols is None:
             symbols = load_focus_symbols(self.config)
-        """
-        Run a single async iteration of the trading pipeline.
-        
-        Args:
-            symbols: Optional list of symbols to process (uses config symbols if not provided)
-        
-        Returns:
-            Dictionary with iteration results
-        """
         symbols = symbols or self.config.symbols
         self.iteration += 1
         iteration_start = datetime.now()
+        self._iteration_started = time.monotonic()
         
         logger.info("-" * 60)
         logger.info(f"Async Iteration {self.iteration} started at {iteration_start.isoformat()}")
@@ -1056,10 +847,9 @@ class AsyncTradingSystemOrchestrator:
             # Step 1: Fetch market data asynchronously
             timeframe = getattr(self.config, "signal_timeframe", "1Day")
             logger.info(f"Fetching {timeframe} market data for {len(symbols)} symbols...")
-            market_data = await self.data_agent.process_async(
-                symbols=symbols,
-                timeframe=timeframe,
-                limit=252  # 1 year of trading days (252) to satisfy strategies that need 200+ bars
+            market_data = await asyncio.wait_for(
+                self.data_agent.process_async(symbols=symbols, timeframe=timeframe, limit=252),
+                timeout=90,
             )
             
             if not market_data:
@@ -1118,15 +908,6 @@ class AsyncTradingSystemOrchestrator:
         
         try:
             while self.running:
-                # Check circuit breaker before iteration
-                if self.circuit_breaker.is_open():
-                    logger.error(
-                        f"CIRCUIT BREAKER IS OPEN - Skipping iteration. "
-                        f"Reason: {self.circuit_breaker.get_metrics()}"
-                    )
-                    await asyncio.sleep(self.config.loop_interval_seconds)
-                    continue
-                
                 # Check market hours - if closed, sleep longer
                 if not is_market_open():
                     status_msg = get_market_status_message()
@@ -1139,6 +920,8 @@ class AsyncTradingSystemOrchestrator:
                 # Watchdog (runs every loop): stops + equity check, off the event loop
                 try:
                     stop_results = await self._async_process(self.position_manager.check_stops)
+                    if stop_results.get("errors"):
+                        logger.error("Position watchdog errors: %s", stop_results["errors"])
                     if stop_results.get("stop_orders_placed", 0) > 0:
                         logger.warning(
                             f"PositionManager exited {stop_results['stop_orders_placed']} position(s): "
@@ -1146,6 +929,20 @@ class AsyncTradingSystemOrchestrator:
                         )
                 except Exception as e:
                     logger.exception(f"Error in PositionManager.check_stops: {str(e)}")
+
+                try:
+                    account = await self._async_process(self.execution_agent.get_account)
+                    self.circuit_breaker.check_equity_drop(float(account.equity))
+                except Exception:
+                    logger.exception("Watchdog equity check failed")
+                if self.circuit_breaker.is_open() or self.check_emergency_stop():
+                    try:
+                        await self._async_process(self.execution_agent.cancel_managed_entries)
+                    except Exception:
+                        logger.exception("Could not verify cancellation of halted entries")
+                    await self.reconcile_positions()
+                    await asyncio.sleep(self.config.loop_interval_seconds)
+                    continue
 
                 # Separated cadence: for 1Day bars, run the signal/rebalance pipeline once
                 # per US/Eastern trading session instead of re-rolling every 60 seconds.
@@ -1157,6 +954,8 @@ class AsyncTradingSystemOrchestrator:
                         account = await self._async_process(self.execution_agent.get_account)
                         if account and hasattr(account, "equity"):
                             self.circuit_breaker.check_equity_drop(float(account.equity))
+                        from core.equity_log import record_equity
+                        record_equity(getattr(self, "db_manager", None), account)
                     except Exception as e:
                         logger.warning(f"Watchdog equity check failed: {e}")
                     logger.debug(

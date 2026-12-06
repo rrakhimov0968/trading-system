@@ -14,6 +14,8 @@ from agents.data_agent import DataAgent
 from core.strategies.indicators import calculate_atr, calculate_rsi
 from models.market_data import MarketData
 from models.enums import OrderSide
+from models.signal import TradingSignal, SignalAction
+from models.audit import ExecutionResult
 from utils.exceptions import ExecutionError
 from utils.database import DatabaseManager
 from config.settings import AppConfig
@@ -119,6 +121,7 @@ class PositionManager:
             alpaca_positions = self.execution_agent.get_positions()
             results["positions_checked"] = len(alpaca_positions)
             
+            self.db_manager.reconcile_order_fills(self.execution_agent)
             if not alpaca_positions:
                 logger.debug("No open positions to check")
                 return results
@@ -194,16 +197,15 @@ class PositionManager:
                         continue
                     
                     # Rest a broker stop while the position is still above it.
+                    planned_stop = float(strategy_info.get("stop_loss") or 0)
+                    if planned_stop and planned_stop > stop_price:
+                        stop_price = planned_stop
                     if current_price > stop_price:
-                        self.execution_agent.ensure_protective_stop(symbol, quantity, stop_price)
+                        if not self.execution_agent.ensure_protective_stop(symbol, quantity, planned_stop or stop_price):
+                            results["errors"].append(f"{symbol}: Broker stop coverage unconfirmed")
 
                     # Check if hard stop-loss triggered
                     if current_price <= stop_price:
-                        if self.execution_agent.has_working_order(symbol, OrderSide.SELL):
-                            logger.info(
-                                f"Stop already working for {symbol}; not sending another sell"
-                            )
-                            continue
                         logger.warning(
                             f"🛑 HARD STOP LOSS TRIGGERED for {symbol} ({strategy_name}): "
                             f"Current ${current_price:.2f} <= Stop ${stop_price:.2f} "
@@ -274,13 +276,7 @@ class PositionManager:
             Dict with 'reason' if exit triggered, None otherwise
         """
         try:
-            # Fetch market data for strategy-specific calculations
-            market_map = self.data_agent.process(
-                [symbol],
-                timeframe="1Day",
-                limit=max(220, self.min_bars_for_atr + 10),
-            )
-            market_data = market_map.get(symbol) if isinstance(market_map, dict) else None
+            market_data = self._daily_history(symbol, max(220, self.min_bars_for_atr + 10))
             
             if not market_data or not market_data.bars or len(market_data.bars) < 30:
                 logger.warning(f"Insufficient data for strategy exit check for {symbol}")
@@ -369,12 +365,7 @@ class PositionManager:
                     self.default_atr_multiplier
                 )
                 
-                # Fetch recent data to calculate ATR
-                market_data = self.data_agent.fetch_data(
-                    symbol=symbol,
-                    timeframe="1Day",
-                    limit=self.min_bars_for_atr + 10  # Extra bars for safety
-                )
+                market_data = self._daily_history(symbol, self.min_bars_for_atr + 10)
                 
                 if market_data and market_data.bars and len(market_data.bars) >= self.min_bars_for_atr:
                     df = market_data.to_dataframe()
@@ -423,7 +414,7 @@ class PositionManager:
             logger.debug(
                 f"{symbol} ({strategy_name}) Stop Price Calculation: "
                 f"Hard Stop=${hard_stop_price:.2f}, "
-                f"ATR Stop=${atr_stop_price:.2f if atr_stop_price else 'N/A'}, "
+                f"ATR Stop={atr_stop_price}, "
                 f"Final Stop=${stop_price:.2f}"
             )
             
@@ -432,7 +423,33 @@ class PositionManager:
         except Exception as e:
             logger.exception(f"Error calculating stop price for {symbol}: {str(e)}")
             return None
-    
+
+    def _daily_history(self, symbol: str, limit: int) -> Optional[MarketData]:
+        """Daily bars for one symbol. None when the fetch fails, so the caller can fall back."""
+        try:
+            market_map = self.data_agent.process([symbol], timeframe="1Day", limit=limit)
+        except Exception as e:
+            logger.warning(f"Could not load daily bars for {symbol}: {e}")
+            return None
+        if not isinstance(market_map, dict):
+            return None
+        return market_map.get(symbol)
+
+    def _record_exit(self, symbol: str, quantity: float, price: float, reason: str, result: Dict[str, Any]) -> None:
+        if not self.db_manager or not result.get("order_id"):
+            return
+        try:
+            signal = TradingSignal(
+                symbol=symbol, action=SignalAction.SELL, strategy_name="PositionManager",
+                confidence=1.0, timestamp=datetime.now(), price=price, qty=quantity,
+                reasoning=reason, approved=True,
+            )
+            execution = ExecutionResult(signal=signal, execution_time=datetime.now())
+            execution.record_submission(result)
+            self.db_manager.log_trade(signal, execution_result=execution)
+        except Exception:
+            logger.exception("Could not record submitted exit for %s", symbol)
+
     def _execute_stop_loss(self, symbol: str, quantity: int, current_price: float, reason: str = "Stop loss") -> bool:
         """
         Execute a stop-loss order (SELL market order).
@@ -451,49 +468,18 @@ class PositionManager:
                 f"Executing {reason} SELL order: {symbol} x {quantity} shares @ market price"
             )
             
-            # A resting protective stop holds the shares, so it has to be
-            # cancelled before a market exit can be accepted. Only a market or
-            # limit sell already in flight counts as "exit already working".
-            sellable = self.execution_agent.release_for_exit(symbol)
-            if sellable is None:
-                logger.error(
-                    f"❌ {reason} for {symbol} not sent: broker state unknown or the "
-                    f"resting stop could not be cancelled"
-                )
+            result = self.execution_agent.submit_guarded_exit(symbol, quantity)
+            if not result:
+                logger.info("No new exit required for %s", symbol)
                 return False
-            try:
-                sellable = float(sellable)
-            except (TypeError, ValueError):
-                logger.error(f"❌ {reason} for {symbol} not sent: unreadable sellable quantity")
-                return False
-            if sellable <= 0:
-                logger.info(
-                    f"Nothing to sell for {symbol}: an exit is already working or the position is closed"
-                )
-                return True
-            if sellable < quantity:
-                logger.warning(
-                    f"Exit for {symbol} reduced to the sellable quantity: {quantity} -> {sellable}"
-                )
-            quantity = min(quantity, sellable)
 
-            order_request = {
-                "symbol": symbol,
-                "quantity": quantity,
-                "side": OrderSide.SELL.value,
-                "order_type": "market",
-                "client_order_id": f"mkt-exit-{symbol}-{datetime.now().strftime('%Y%m%d')}"[:48],
-            }
-            
-            # Execute via ExecutionAgent
-            result = self.execution_agent.process(order_request)
-            
             if result and result.get("order_id"):
                 logger.info(
                     f"✅ {reason} order executed: {symbol} x {quantity} shares, "
                     f"Order ID: {result.get('order_id')}"
                 )
-                return True
+                self._record_exit(symbol, quantity, current_price, reason, result)
+                return result.get("status") not in {"rejected", "canceled", "expired"}
             else:
                 logger.error(f"❌ {reason} order failed for {symbol}: No order ID returned")
                 return False

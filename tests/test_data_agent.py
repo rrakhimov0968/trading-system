@@ -37,7 +37,7 @@ class TestDataAgentInitialization:
             data_provider=None
         )
         
-        with pytest.raises(AgentError, match="No data provider configured"):
+        with pytest.raises(AgentError, match="data provider configured"):
             DataAgent(config=config_no_provider)
     
     def test_init_with_alpaca_provider(self, mock_config):
@@ -58,6 +58,11 @@ class TestDataAgentInitialization:
 @pytest.mark.unit
 class TestDataAgentProcess:
     """Test DataAgent process method."""
+    @pytest.fixture(autouse=True)
+    def isolate_transport_from_bar_validation(self, monkeypatch):
+        monkeypatch.setattr(DataAgent, "_validate_market_data", lambda *args, **kwargs: True)
+
+
     
     @patch('yfinance.Ticker')
     def test_process_yahoo_single_symbol(self, mock_ticker, mock_config):
@@ -133,6 +138,11 @@ class TestDataAgentProcess:
 @pytest.mark.unit
 class TestDataAgentYahooFetch:
     """Test Yahoo Finance data fetching."""
+    @pytest.fixture(autouse=True)
+    def isolate_transport_from_bar_validation(self, monkeypatch):
+        monkeypatch.setattr(DataAgent, "_validate_market_data", lambda *args, **kwargs: True)
+
+
     
     @patch('yfinance.Ticker')
     def test_fetch_yahoo_data_success(self, mock_ticker, mock_config):
@@ -166,8 +176,7 @@ class TestDataAgentYahooFetch:
         assert isinstance(market_data, MarketData)
         assert market_data.symbol == "AAPL"
         assert len(market_data.bars) == 5
-        assert market_data.dataframe is not None
-        assert len(market_data.dataframe) == 5
+        assert len(market_data.to_dataframe()) == 5
     
     @patch('yfinance.Ticker')
     def test_fetch_yahoo_data_empty(self, mock_ticker, mock_config):
@@ -226,6 +235,11 @@ class TestDataAgentYahooFetch:
 @pytest.mark.unit
 class TestDataAgentCache:
     """Test caching functionality."""
+    @pytest.fixture(autouse=True)
+    def isolate_transport_from_bar_validation(self, monkeypatch):
+        monkeypatch.setattr(DataAgent, "_validate_market_data", lambda *args, **kwargs: True)
+
+
     
     @patch('yfinance.Ticker')
     def test_cache_hit(self, mock_ticker, mock_config):
@@ -313,6 +327,11 @@ class TestDataAgentHealthCheck:
 @pytest.mark.asyncio
 class TestDataAgentAsync:
     """Test async functionality of DataAgent."""
+    @pytest.fixture(autouse=True)
+    def isolate_transport_from_bar_validation(self, monkeypatch):
+        monkeypatch.setattr(DataAgent, "_validate_market_data", lambda *args, **kwargs: True)
+
+
     
     @patch('yfinance.Ticker')
     async def test_fetch_data_async(self, mock_ticker, mock_config):
@@ -448,3 +467,27 @@ class TestDataAgentAsync:
         # Session should be closed
         assert agent._async_session is None or agent._async_session.closed
 
+
+
+@pytest.mark.asyncio
+async def test_async_cache_separates_explicit_windows_and_fallback_provider(mock_config, monkeypatch):
+    from datetime import timezone
+
+    agent = DataAgent(config=mock_config)
+    alpaca_result = MarketData(symbol="AAPL", bars=[])
+    yahoo_result = MarketData(symbol="AAPL", bars=[])
+    alpaca = Mock(return_value=alpaca_result)
+    yahoo = Mock(return_value=yahoo_result)
+    monkeypatch.setattr(agent, "_fetch_alpaca_data", alpaca)
+    monkeypatch.setattr(agent, "_fetch_yahoo_data", yahoo)
+    monkeypatch.setattr(agent, "_validate_market_data", lambda *args: True)
+    beginning = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    later = datetime(2025, 3, 1, tzinfo=timezone.utc)
+    end = datetime(2025, 6, 1, tzinfo=timezone.utc)
+
+    assert await agent.fetch_data_async("AAPL", start_date=beginning, end_date=end, provider=DataProvider.ALPACA) is alpaca_result
+    assert await agent.fetch_data_async("AAPL", start_date=later, end_date=end, provider=DataProvider.ALPACA) is alpaca_result
+    assert await agent.fetch_data_async("AAPL", start_date=later, end_date=end, provider=DataProvider.YAHOO) is yahoo_result
+    assert await agent.fetch_data_async("AAPL", start_date=later, end_date=end, provider=DataProvider.ALPACA) is alpaca_result
+    assert alpaca.call_count == 2
+    assert yahoo.call_count == 1

@@ -72,7 +72,7 @@ def test_tier_exposure_tracker():
     # Try to add more Tier 3 (should reject)
     approved, reason = tracker.check_tier_capacity(
         'TIER3',
-        5000,  # $5K more
+        8000,  # Exceeds the hard cap plus tolerance
         exposures_drifted['TIER3'],
         account_value
     )
@@ -146,12 +146,12 @@ def test_tiered_position_sizer():
     )
     
     # Test Tier 1 (should work)
-    shares, meta = sizer.calculate_shares('SPY', 450.0, 'TIER1')
+    shares, meta = sizer.calculate_shares('SPY', 450.0, 'TIER1', account_value=10000)
     assert shares > 0, f"Tier 1 should get shares, but got {shares}"
     assert meta['position_notional'] >= 10.0, f"Should meet minimum notional, got ${meta['position_notional']:.2f}"
     
     # Test Tier 3 expensive stock (fractional)
-    shares, meta = sizer.calculate_shares('COST', 900.0, 'TIER3')
+    shares, meta = sizer.calculate_shares('COST', 900.0, 'TIER3', account_value=10000)
     assert shares > 0, f"Expensive Tier 3 should get fractional shares, but got {shares}"
     assert shares < 1, f"Should be fractional (< 1 share), got {shares:.4f}"
     
@@ -162,7 +162,7 @@ def test_tiered_position_sizer():
         min_notional=10.0
     )
     
-    shares, meta = sizer_no_frac.calculate_shares('COST', 900.0, 'TIER3')
+    shares, meta = sizer_no_frac.calculate_shares('COST', 900.0, 'TIER3', account_value=10000)
     if shares == 0:
         print("⚠️  No fractional: Expensive stock skipped (expected)")
     

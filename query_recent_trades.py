@@ -5,6 +5,7 @@ Usage:
     python query_recent_trades.py
     python query_recent_trades.py --days 7
     python query_recent_trades.py --symbol AAPL
+    python query_recent_trades.py --include-failed
 """
 import argparse
 import sys
@@ -21,7 +22,8 @@ def query_recent_trades(
     db_manager: DatabaseManager,
     days: int = 7,
     symbol: Optional[str] = None,
-    limit: int = 100
+    limit: int = 100,
+    executed_only: bool = True
 ) -> List[TradeHistory]:
     """
     Query recent trades from the database.
@@ -31,6 +33,7 @@ def query_recent_trades(
         days: Number of days to look back
         symbol: Optional symbol filter
         limit: Maximum number of results
+        executed_only: Only show executed trades (default: True)
     
     Returns:
         List of TradeHistory records
@@ -48,6 +51,10 @@ def query_recent_trades(
             # Filter by symbol if provided
             if symbol:
                 query = query.filter(TradeHistory.symbol == symbol.upper())
+
+            # Filter executed trades if requested
+            if executed_only:
+                query = query.filter(TradeHistory.executed == True)
             
             # Order by timestamp (most recent first)
             query = query.order_by(desc(TradeHistory.timestamp)).limit(limit)
@@ -178,6 +185,11 @@ Examples:
         default=100,
         help='Maximum number of trades to show (default: 100)'
     )
+    parser.add_argument(
+        '--include-failed',
+        action='store_true',
+        help='Include failed/non-executed trades (attempts/rejections)'
+    )
     
     args = parser.parse_args()
     
@@ -196,7 +208,8 @@ Examples:
         db_manager=db_manager,
         days=args.days,
         symbol=args.symbol,
-        limit=args.limit
+        limit=args.limit,
+        executed_only=not args.include_failed
     )
     
     # Print results

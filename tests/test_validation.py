@@ -116,3 +116,13 @@ class TestPriceValidation:
         with pytest.raises(ValidationError, match="Price too large"):
             validate_price(1000001.0)
 
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True])
+def test_nonfinite_or_boolean_order_numbers_are_rejected(value):
+    from models.validation import validate_price, validate_quantity
+    from utils.exceptions import ValidationError
+
+    for validate in (validate_price, validate_quantity):
+        with pytest.raises(ValidationError):
+            validate(value)

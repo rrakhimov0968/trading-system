@@ -59,6 +59,7 @@ def get_sp500_symbols() -> List[str]:
         import requests
         from bs4 import BeautifulSoup
         
+        logger.warning("Using present-day index membership. Historical results have survivorship bias.")
         url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
         response = requests.get(url, timeout=10)
         soup = BeautifulSoup(response.content, 'html.parser')
@@ -514,19 +515,7 @@ def main():
                 
                 completed += 1
             
-            # Mark stock as completed if all strategies ran (even if some failed)
-            completed_stocks.add(symbol)
-            
-            # Save progress after each stock
-            progress[progress_key] = {
-                'completed_stocks': list(completed_stocks),
-                'batch': batch_idx,
-                'last_symbol': symbol,
-                'total_completed': completed,
-                'last_update': datetime.now().isoformat()
-            }
-            save_progress(progress)
-            
+            all_results_saved = True
             # Save results to CSV files after each stock (one file per strategy)
             print(f"  💾 Saving CSV files...")
             for strategy_name in strategies:
@@ -541,9 +530,23 @@ def main():
                     logger.info(f"Saving {result_count} results for {strategy_name} to {output_file}")
                     save_results_to_csv(strategy_results[strategy_name], output_file)
                 except Exception as e:
+                    all_results_saved = False
                     logger.error(f"Failed to save CSV for {strategy_name}: {e}", exc_info=True)
                     print(f"  ❌ ERROR: Failed to save {strategy_name} results: {e}")
             
+            if all_results_saved and all("error" not in row for row in stock_results):
+                completed_stocks.add(symbol)
+
+                # Save progress after each stock
+                progress[progress_key] = {
+                    'completed_stocks': list(completed_stocks),
+                    'batch': batch_idx,
+                    'last_symbol': symbol,
+                    'total_completed': completed,
+                    'last_update': datetime.now().isoformat()
+                }
+                save_progress(progress)
+
             # Print stock summary
             valid_results = [r for r in stock_results if r and 'total_return' in r]
             if valid_results:

@@ -1,7 +1,8 @@
 """Data agent for fetching market data from various providers."""
 from datetime import datetime, timedelta
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 import pandas as pd
+import pytz
 import yfinance as yf
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockQuotesRequest, StockTradesRequest
@@ -18,6 +19,42 @@ from utils.exceptions import APIError, AgentError
 from utils.retry import retry_with_backoff, RetryConfig
 from utils.rate_limiter import get_rate_limiter
 from config.settings import DataProvider, DataProviderConfig
+
+# This account cannot query the most recent SIP bars. A request whose end is
+# inside this window is rejected with 403; ending at or before it succeeds.
+ALPACA_SIP_DELAY = timedelta(minutes=16)
+# Alpaca applies `limit` to the whole multi-symbol response, not per symbol.
+ALPACA_MAX_BARS_PER_REQUEST = 10_000
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """UTC for an aware timestamp. A naive one is local wall time, as datetime.now() returns."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.astimezone(pytz.UTC)
+
+
+def alpaca_request_window(
+    start_date: Optional[datetime],
+    end_date: Optional[datetime],
+    now: Optional[datetime] = None,
+) -> Tuple[datetime, datetime]:
+    """Start and end for an Alpaca bars request, kept outside the SIP delay."""
+    moment = _as_utc(now) if now is not None else datetime.now(pytz.UTC)
+    latest = moment - ALPACA_SIP_DELAY
+    if end_date is None:
+        end = latest
+    else:
+        end = _as_utc(end_date)
+        if end > latest:
+            end = latest
+    if start_date is None:
+        start = end - timedelta(days=365)
+    else:
+        start = _as_utc(start_date)
+    if start >= end:
+        start = end - timedelta(days=365)
+    return start, end
 
 
 class DataAgent(BaseAgent):
@@ -40,11 +77,13 @@ class DataAgent(BaseAgent):
         self.data_config = self.config.data_provider
         if not self.data_config:
             raise AgentError(
-                "No data provider configured. Set POLYGON_API_KEY, ALPACA_API_KEY, or use Yahoo Finance.",
+                "No Alpaca or Yahoo Finance data provider configured.",
                 correlation_id=self._correlation_id
             )
         
         self.provider = self.data_config.provider
+        if self.provider == DataProvider.POLYGON:
+            raise AgentError("Polygon market-data provider is unsupported")
         self._cache: Dict[str, tuple] = {}  # Simple in-memory cache: {key: (data, timestamp)}
         
         # Async session for HTTP requests (initialized lazily)
@@ -65,6 +104,9 @@ class DataAgent(BaseAgent):
         
         # Initialize provider-specific clients
         if self.provider == DataProvider.ALPACA:
+            override = self.data_config.base_url
+            if override and override.rstrip("/") != "https://data.alpaca.markets":
+                raise AgentError("Alpaca data URL override must target the Alpaca data service")
             try:
                 self.alpaca_client = StockHistoricalDataClient(
                     api_key=self.data_config.api_key,
@@ -78,10 +120,6 @@ class DataAgent(BaseAgent):
                     "Failed to initialize Alpaca data client",
                     correlation_id=self._correlation_id
                 ) from error
-        elif self.provider == DataProvider.POLYGON:
-            # Polygon client initialization would go here
-            # For now, we'll use Alpaca's Polygon integration if available
-            self.log_info(f"DataAgent initialized with Polygon provider")
         elif self.provider == DataProvider.YAHOO:
             # Yahoo Finance requires no initialization
             self.log_info(f"DataAgent initialized with Yahoo Finance provider")
@@ -94,8 +132,8 @@ class DataAgent(BaseAgent):
         start_date: Optional[datetime],
         end_date: Optional[datetime],
     ) -> str:
-        start_tag = start_date.strftime("%Y%m%d%H%M") if start_date else "none"
-        end_tag = end_date.strftime("%Y%m%d%H%M") if end_date else "none"
+        start_tag = start_date.isoformat() if start_date else "none"
+        end_tag = end_date.isoformat() if end_date else "none"
         return f"{symbol}_{timeframe}_{limit}_{start_tag}_{end_tag}"
 
     def process(
@@ -192,8 +230,6 @@ class DataAgent(BaseAgent):
         """Fetch data using the configured provider."""
         if self.provider == DataProvider.ALPACA:
             return self._fetch_alpaca_data(symbol, timeframe, start_date, end_date, limit, strict_validation=strict_validation)
-        elif self.provider == DataProvider.POLYGON:
-            return self._fetch_polygon_data(symbol, timeframe, start_date, end_date, limit)
         elif self.provider == DataProvider.YAHOO:
             return self._fetch_yahoo_data(symbol, timeframe, start_date, end_date, limit)
         else:
@@ -233,22 +269,9 @@ class DataAgent(BaseAgent):
             
             alpaca_tf = tf_mapping.get(timeframe, TimeFrame.Day)
             
-            # Set default dates if not provided
-            # Alpaca API requires timezone-aware dates
-            import pytz
-            if not end_date:
-                end_date = datetime.now(pytz.UTC)
-            elif end_date.tzinfo is None:
-                # Make timezone-aware if not already
-                end_date = pytz.UTC.localize(end_date)
-            
-            if not start_date:
-                # Use 1 year lookback (252 trading days) to satisfy strategies that need 200+ bars
-                # 365 calendar days ≈ 252 trading days (accounts for weekends/holidays)
-                start_date = end_date - timedelta(days=365)
-            elif start_date.tzinfo is None:
-                # Make timezone-aware if not already
-                start_date = pytz.UTC.localize(start_date)
+            # Keep the window outside the recent-SIP delay. A naive timestamp is
+            # local wall time; labelling it UTC is what used to hide this 403.
+            start_date, end_date = alpaca_request_window(start_date, end_date)
             
             # Request bars
             request_params = StockBarsRequest(
@@ -266,13 +289,8 @@ class DataAgent(BaseAgent):
             
             bars_response = self.alpaca_client.get_stock_bars(request_params)
             
-            # Log what Alpaca actually returned (INFO level for visibility)
-            self.log_info(
-                f"Alpaca API response for {symbol}: "
-                f"type={type(bars_response)}, "
-                f"is_tuple={isinstance(bars_response, tuple)}, "
-                f"is_dict={isinstance(bars_response, dict)}, "
-                f"hasattr_data={hasattr(bars_response, 'data') if bars_response else False}"
+            self.log_debug(
+                f"Alpaca API response for {symbol}: type={type(bars_response)}"
             )
             
             # Check if response is None or empty
@@ -331,36 +349,36 @@ class DataAgent(BaseAgent):
             if isinstance(bars_response, tuple):
                 # Alpaca returns tuple: ('data', {'AAPL': [bars...]})
                 if len(bars_response) >= 2:
-                    self.log_info(f"Alpaca response is tuple with {len(bars_response)} elements for {symbol}")
+                    self.log_debug(f"Alpaca response is tuple with {len(bars_response)} elements for {symbol}")
                     response_data = bars_response[1]  # Get the dict from tuple
-                    self.log_info(f"Extracted response_data type: {type(response_data)}, keys: {list(response_data.keys()) if isinstance(response_data, dict) else 'N/A'}")
+                    self.log_debug(f"Extracted response_data type: {type(response_data)}")
                 else:
                     self.log_warning(f"Unexpected tuple format for {symbol}: {bars_response}")
                     response_data = None
             elif isinstance(bars_response, dict):
                 # Direct dict response
-                self.log_info(f"Alpaca response is direct dict for {symbol}")
+                self.log_debug(f"Alpaca response is direct dict for {symbol}")
                 response_data = bars_response
             else:
                 # Try to convert or access as dict - Alpaca may return response object
-                self.log_info(f"Alpaca response is object type {type(bars_response)} for {symbol}, checking attributes...")
+                self.log_debug(f"Alpaca response is object type {type(bars_response)} for {symbol}")
                 if hasattr(bars_response, 'data'):
                     # Alpaca response object with .data attribute
                     data_attr = bars_response.data
-                    self.log_info(f"Found .data attribute: type={type(data_attr)}, is_dict={isinstance(data_attr, dict)}")
+                    self.log_debug(f"Found .data attribute: type={type(data_attr)}")
                     # .data might be the dict we need, or it might be another tuple
                     if isinstance(data_attr, dict):
                         response_data = data_attr
                     elif isinstance(data_attr, tuple) and len(data_attr) >= 2:
                         # Nested tuple: response.data = ('data', {...})
                         response_data = data_attr[1]
-                        self.log_info(f"Extracted from nested tuple in .data attribute")
+                        self.log_debug("Extracted from nested tuple in .data attribute")
                     else:
                         self.log_warning(f"Unexpected .data format: {type(data_attr)}")
                         response_data = None
                 elif hasattr(bars_response, '__dict__'):
                     response_data = bars_response.__dict__
-                    self.log_info(f"Using __dict__ for {symbol}")
+                    self.log_debug(f"Using __dict__ for {symbol}")
                 else:
                     self.log_warning(f"Unexpected response format for {symbol}: {type(bars_response)}, no .data or __dict__")
                     # Try to see if it's iterable or has other attributes
@@ -368,7 +386,7 @@ class DataAgent(BaseAgent):
                         try:
                             # Maybe it's an iterable of bars?
                             bars_list = list(bars_response)
-                            self.log_info(f"Response is iterable, extracted {len(bars_list)} items")
+                            self.log_debug(f"Response is iterable, extracted {len(bars_list)} items")
                             # Create a dict with symbol as key
                             response_data = {symbol: bars_list}
                         except Exception as e:
@@ -521,22 +539,29 @@ class DataAgent(BaseAgent):
             
             alpaca_tf = tf_mapping.get(timeframe, TimeFrame.Day)
             
-            # Set default dates if not provided
-            import pytz
-            if not end_date:
-                end_date = datetime.now(pytz.UTC)
-            elif end_date.tzinfo is None:
-                end_date = pytz.UTC.localize(end_date)
-            
-            if not start_date:
-                start_date = end_date - timedelta(days=365)
-            elif start_date.tzinfo is None:
-                start_date = pytz.UTC.localize(start_date)
-            
-            # Batch request: pass all symbols at once
+            start_date, end_date = alpaca_request_window(start_date, end_date)
+
+            # `limit` counts bars in the whole response. Passing it through
+            # unchanged gives the first symbol everything and the rest nothing.
+            n_symbols = len(symbols_to_fetch)
+            request_limit = (limit * n_symbols) if limit else None
+            if request_limit and request_limit > ALPACA_MAX_BARS_PER_REQUEST:
+                self.log_info(
+                    f"Batch of {n_symbols} symbols at {limit} bars would exceed "
+                    f"Alpaca's {ALPACA_MAX_BARS_PER_REQUEST} bar cap; fetching one by one"
+                )
+                for symbol in symbols_to_fetch:
+                    try:
+                        results[symbol] = self._fetch_alpaca_data(
+                            symbol, timeframe, start_date, end_date, limit, strict_validation=False
+                        )
+                    except Exception as e:
+                        self.log_warning(f"Failed to fetch {symbol}: {e}")
+                return results
+
             self.log_info(
-                f"Batch fetching {len(symbols_to_fetch)} symbols from Alpaca "
-                f"(1 API call instead of {len(symbols_to_fetch)})"
+                f"Batch fetching {n_symbols} symbols from Alpaca "
+                f"(1 API call instead of {n_symbols})"
             )
             
             request_params = StockBarsRequest(
@@ -544,7 +569,7 @@ class DataAgent(BaseAgent):
                 timeframe=alpaca_tf,
                 start=start_date,
                 end=end_date,
-                limit=limit
+                limit=request_limit
             )
             
             bars_response = self.alpaca_client.get_stock_bars(request_params)
@@ -698,27 +723,6 @@ class DataAgent(BaseAgent):
                 correlation_id=self._correlation_id
             ) from e
     
-    def _fetch_polygon_data(
-        self,
-        symbol: str,
-        timeframe: str,
-        start_date: Optional[datetime],
-        end_date: Optional[datetime],
-        limit: int
-    ) -> MarketData:
-        """
-        Fetch data from Polygon.io.
-        
-        Note: Full Polygon implementation would require the polygon-api-client library.
-        This is a placeholder that can be extended.
-        """
-        # For now, fall back to Yahoo Finance if Polygon is selected but not fully implemented
-        self.log_warning(
-            "Polygon provider selected but not fully implemented. Falling back to Yahoo Finance.",
-            symbol=symbol
-        )
-        return self._fetch_yahoo_data(symbol, timeframe, start_date, end_date, limit)
-    
     def _fetch_yahoo_data(
         self,
         symbol: str,
@@ -772,8 +776,7 @@ class DataAgent(BaseAgent):
                     )
                 else:
                     self.log_warning(f"Yahoo Finance error for {symbol}: {error_msg}")
-                # Return empty MarketData instead of raising error
-                return MarketData(symbol=symbol, bars=[])
+                raise AgentError(f"Yahoo Finance request failed for {symbol}") from yf_error
             
             if df.empty:
                 self.log_warning(f"No data returned from Yahoo Finance for {symbol}")
@@ -1036,7 +1039,8 @@ class DataAgent(BaseAgent):
         timeframe: str = "1Day",
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
-        limit: int = 252  # Default to 1 year of trading days (252) to satisfy strategy requirements
+        limit: int = 252,
+        provider: Optional[DataProvider] = None
     ) -> MarketData:
         """
         Fetch market data asynchronously for a single symbol.
@@ -1057,15 +1061,16 @@ class DataAgent(BaseAgent):
         try:
             validated_symbol = validate_symbol(symbol)
             
-            # Check cache first
-            cache_key = f"{validated_symbol}_{timeframe}_{limit}"
+            provider = provider or self.provider
+            key = self._make_cache_key(validated_symbol, timeframe, limit, start_date, end_date)
+            cache_key = f"{provider.value}:{key}"
             cached_data = self._get_from_cache(cache_key)
             if cached_data:
                 self.log_debug(f"Using cached data for {validated_symbol}")
                 return cached_data
             
             # Acquire rate limiter before making API call (for Alpaca)
-            if self.provider == DataProvider.ALPACA:
+            if provider == DataProvider.ALPACA:
                 if not await self.rate_limiter.acquire_async(blocking=True, timeout=60.0):
                     raise AgentError(
                         f"Rate limiter timeout for {validated_symbol} - too many requests",
@@ -1076,7 +1081,7 @@ class DataAgent(BaseAgent):
             # Since yfinance and Alpaca clients are sync, we wrap them in executor
             loop = await self._get_event_loop()
             
-            if self.provider == DataProvider.ALPACA:
+            if provider == DataProvider.ALPACA:
                 market_data = await loop.run_in_executor(
                     None,
                     self._fetch_alpaca_data,
@@ -1086,17 +1091,7 @@ class DataAgent(BaseAgent):
                     end_date,
                     limit
                 )
-            elif self.provider == DataProvider.POLYGON:
-                market_data = await loop.run_in_executor(
-                    None,
-                    self._fetch_polygon_data,
-                    validated_symbol,
-                    timeframe,
-                    start_date,
-                    end_date,
-                    limit
-                )
-            elif self.provider == DataProvider.YAHOO:
+            elif provider == DataProvider.YAHOO:
                 market_data = await loop.run_in_executor(
                     None,
                     self._fetch_yahoo_data,
@@ -1108,7 +1103,7 @@ class DataAgent(BaseAgent):
                 )
             else:
                 raise AgentError(
-                    f"Unsupported data provider: {self.provider}",
+                    f"Unsupported data provider: {provider}",
                     correlation_id=self._correlation_id
                 )
             
@@ -1204,13 +1199,8 @@ class DataAgent(BaseAgent):
             # Try Yahoo Finance fallback for symbols that failed due to validation/no data
             if failed_symbols and self.provider != DataProvider.YAHOO:
                 self.log_info(f"Attempting Yahoo Finance fallback for {len(failed_symbols)} symbols...")
-                original_provider = self.provider
-                original_client = None
-                
-                # Temporarily switch to Yahoo provider
                 try:
                     import yfinance as yf
-                    self.provider = DataProvider.YAHOO
                     
                     yahoo_tasks = [
                         self.fetch_data_async(
@@ -1218,7 +1208,8 @@ class DataAgent(BaseAgent):
                             timeframe,
                             start_date,
                             end_date,
-                            limit
+                            limit,
+                            provider=DataProvider.YAHOO,
                         )
                         for symbol in failed_symbols
                     ]
@@ -1236,9 +1227,6 @@ class DataAgent(BaseAgent):
                     self.log_warning("yfinance not available for fallback")
                 except Exception as e:
                     self.log_warning(f"Yahoo Finance fallback failed: {e}")
-                finally:
-                    # Restore original provider
-                    self.provider = original_provider
             
             self.log_info(
                 f"Successfully fetched data for {len(results)}/{len(symbols)} symbols asynchronously",

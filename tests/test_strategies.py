@@ -135,7 +135,7 @@ class TestBollingerBands:
     
     def test_bollinger_signal(self):
         """Test Bollinger Bands reversion."""
-        data = create_sample_market_data(num_bars=60)
+        data = create_sample_market_data(num_bars=220)
         strategy = BollingerBandsReversion()
         
         signal = strategy.generate_signal(data)
