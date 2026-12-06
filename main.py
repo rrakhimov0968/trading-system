@@ -54,6 +54,21 @@ def main() -> None:
             f"data_provider={config.data_provider.provider.value if config.data_provider else 'None'}"
         )
         
+        paper_flag = bool(config.alpaca.paper)
+        mode_is_live = config.trading_mode.value == "live"
+        if mode_is_live == paper_flag:
+            raise RuntimeError(
+                "TRADING_MODE and ALPACA_PAPER disagree. "
+                "Dry run: TRADING_MODE=paper and ALPACA_PAPER=true, using paper API keys. "
+                "Live capital: TRADING_MODE=live and ALPACA_PAPER=false, using live API keys "
+                "from a funded Alpaca account. Do not point live keys at the paper flag."
+            )
+        if mode_is_live:
+            logger.warning(
+                "LIVE TRADING is enabled. Orders will use real capital. "
+                "Run paper mode across several sessions before this."
+            )
+
         # Check if async mode is enabled (default to true now)
         use_async = os.getenv("USE_ASYNC_ORCHESTRATOR", "true").lower() == "true"
         

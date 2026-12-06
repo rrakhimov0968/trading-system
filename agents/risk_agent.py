@@ -99,17 +99,36 @@ class RiskAgent(BaseAgent):
             signal_count=len(signals)
         )
         
-        # Fetch account balance if available
-        if execution_agent and self._account_balance is None:
+        # Size from the broker equity on every pass. A failed read must not
+        # fall back to a made-up balance, or a live order is sized for the wrong account.
+        if execution_agent:
             try:
                 account = execution_agent.get_account()
-                self._account_balance = float(account.equity) if hasattr(account, 'equity') else float(account.cash)
+                equity = float(account.equity)
+                if equity <= 0:
+                    raise RiskCheckError(
+                        "Account equity is not positive; refusing to size orders",
+                        correlation_id=self._correlation_id,
+                    )
+                self._account_balance = equity
+                raw_buying_power = getattr(account, "buying_power", None)
+                try:
+                    buying_power = float(raw_buying_power)
+                except (TypeError, ValueError):
+                    buying_power = equity
+                self._buying_power = buying_power
+                self._enforce_session_loss = True
                 self.log_info(f"Account balance: ${self._account_balance:,.2f}")
+            except RiskCheckError:
+                raise
             except Exception as e:
-                self.log_warning(f"Failed to fetch account balance: {e}, using default")
-                self._account_balance = float(self.config.__dict__.get('risk_default_account_balance', 10000.0))
+                raise RiskCheckError(
+                    f"Refusing to size orders without broker equity: {e}",
+                    correlation_id=self._correlation_id,
+                ) from e
         elif self._account_balance is None:
             self._account_balance = float(self.config.__dict__.get('risk_default_account_balance', 10000.0))
+            self._buying_power = self._account_balance
             self.log_info(f"Using default account balance: ${self._account_balance:,.2f}")
         
         approved_signals = []
@@ -258,6 +277,9 @@ class RiskAgent(BaseAgent):
             
             # Use the smaller of equal weight or max position %
             position_value = min(equal_weight_value, max_position_value)
+            buying_power = getattr(self, "_buying_power", None)
+            if buying_power is not None:
+                position_value = min(position_value, max(float(buying_power), 0.0))
             
             # Calculate quantity (round down to avoid over-allocation)
             qty = int(position_value / signal.price)
@@ -362,6 +384,17 @@ class RiskAgent(BaseAgent):
                 }
             )
         
+        # Realized session loss. This reads broker equity against the day's open,
+        # including after a restart. The in-memory counter below is additional.
+        if signal.action == SignalAction.BUY and getattr(self, "_enforce_session_loss", False):
+            from core.session_risk import buys_blocked
+            blocked, block_reason = buys_blocked(self._account_balance, self.max_daily_loss)
+            if blocked:
+                raise RiskCheckError(
+                    block_reason,
+                    correlation_id=self._correlation_id,
+                )
+
         # Validate against daily loss limit (Rule 3)
         max_daily_loss_absolute = self.max_daily_loss * self._account_balance
         potential_daily_loss = self._current_daily_loss + actual_risk_amount

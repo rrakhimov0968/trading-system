@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 Base = declarative_base()
 
 
+def _redact_db_url(db_url: str) -> str:
+    """Hide a password embedded in a database URL before it is logged."""
+    import re
+    return re.sub(r"://([^:/@]+):([^@]+)@", r"://\1:***@", db_url)
+
+
 class TradeHistory(Base):
     """Trade history table for persisting executed trades."""
     __tablename__ = 'trade_history'
@@ -32,7 +38,7 @@ class TradeHistory(Base):
     symbol = Column(String, nullable=False, index=True)
     action = Column(Enum(SignalAction), nullable=False)
     strategy_name = Column(String, nullable=False)
-    qty = Column(Integer)
+    qty = Column(Float)
     price = Column(Float, nullable=False)
     fill_price = Column(Float)  # Actual execution price
     stop_loss = Column(Float)
@@ -256,7 +262,7 @@ class DatabaseManager:
         # Create tables
         Base.metadata.create_all(self.engine)
         
-        logger.info(f"DatabaseManager initialized with URL: {db_url}")
+        logger.info(f"DatabaseManager initialized with URL: {_redact_db_url(db_url)}")
     
     @contextmanager
     def session(self):
@@ -323,8 +329,13 @@ class DatabaseManager:
                 drawdown = getattr(signal, 'drawdown', None)
                 expectancy = getattr(signal, 'expectancy', None)
                 
-                # Check if trade with this ID already exists (upsert logic)
-                existing_trade = session.query(TradeHistory).filter_by(id=correlation_id).first()
+                # One row per broker order. The iteration correlation id is metadata,
+                # not the primary key, so several fills in one loop do not overwrite
+                # each other.
+                existing_trade = None
+                if order_id:
+                    existing_trade = session.query(TradeHistory).filter_by(order_id=order_id).first()
+                trade_id = existing_trade.id if existing_trade else str(uuid.uuid4())
                 
                 if existing_trade:
                     # Update existing trade
@@ -352,7 +363,7 @@ class DatabaseManager:
                 else:
                     # Insert new trade
                     trade = TradeHistory(
-                        id=correlation_id,
+                        id=trade_id,
                         symbol=signal.symbol,
                         action=signal.action,
                         strategy_name=signal.strategy_name,

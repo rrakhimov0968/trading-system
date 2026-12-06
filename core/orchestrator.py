@@ -343,9 +343,18 @@ class TradingSystemOrchestrator:
             
             # Get positions from order tracker (symbols we've placed orders for)
             tracked_symbols = set(self.order_tracker.last_order_time.keys())
+            try:
+                open_orders = self.execution_agent.get_open_orders()
+                working_symbols = {order.symbol for order in open_orders}
+            except Exception as order_error:
+                logger.error(
+                    f"Could not read open orders during reconciliation: {order_error}. "
+                    "Leaving cooldowns in place."
+                )
+                working_symbols = set(tracked_symbols)
             
-            # Check for mismatches
-            missing_in_alpaca = tracked_symbols - alpaca_symbols
+            # An accepted order that has not filled yet is still working.
+            missing_in_alpaca = tracked_symbols - alpaca_symbols - working_symbols
             missing_in_tracker = alpaca_symbols - tracked_symbols
             
             if missing_in_alpaca:
@@ -593,10 +602,8 @@ class TradingSystemOrchestrator:
                     logger.info(f"Risk validation completed: {len(signals)} approved, {len(rejected)} rejected")
                 except Exception as e:
                     logger.error(f"RiskAgent failed: {e}", exc_info=True)
-                    logger.warning("Continuing with unvalidated signals due to RiskAgent failure")
-                    # Continue with signals (but mark as not approved)
-                    for signal in signals:
-                        signal.approved = False
+                    logger.error("Refusing to execute: risk checks did not finish")
+                    signals = []
             
             # Check account equity before execution (circuit breaker protection)
             try:
@@ -618,7 +625,8 @@ class TradingSystemOrchestrator:
                         logger.error("Circuit breaker opened due to equity drop - stopping execution")
                         signals = []  # Prevent execution
             except Exception as e:
-                logger.warning(f"Failed to check account equity: {e}")
+                logger.error(f"Failed to check account equity: {e}. Refusing to trade this iteration.")
+                signals = []
             
             # Step 5: Execution Agent executes approved trades
             if signals:
@@ -628,11 +636,22 @@ class TradingSystemOrchestrator:
                 try:
                     current_positions = self.execution_agent.get_positions()
                     position_symbols = {pos.symbol for pos in current_positions}
+                    # Map broker-reported position quantities for SELL clamping (prevents 40310000 insufficient qty)
+                    position_qty_by_symbol = {}
+                    for pos in current_positions:
+                        try:
+                            position_qty_by_symbol[pos.symbol] = float(getattr(pos, "qty", 0) or 0)
+                        except Exception:
+                            position_qty_by_symbol[pos.symbol] = 0.0
                     logger.info(f"Current open positions: {', '.join(position_symbols) if position_symbols else 'None'}")
                 except Exception as e:
-                    logger.warning(f"Failed to fetch positions: {e}. Proceeding with caution.")
+                    logger.error(
+                        f"Failed to fetch positions: {e}. Refusing to trade this iteration."
+                    )
+                    signals = []
                     current_positions = []
                     position_symbols = set()
+                    position_qty_by_symbol = {}
                 
                 # Get account value for tier tracking and sizing
                 account_value = None
@@ -809,6 +828,37 @@ class TradingSystemOrchestrator:
                             execution_result.error = "No position to sell"
                             execution_results.append(execution_result)
                             continue
+
+                        # Clamp SELL qty to broker-reported position quantity
+                        available_qty = float(position_qty_by_symbol.get(signal.symbol, 0.0) or 0.0)
+                        if available_qty <= 0:
+                            logger.warning(
+                                f"🚫 SKIPPING SELL order for {signal.symbol}: Broker reports 0 available qty."
+                            )
+                            execution_result.executed = False
+                            execution_result.error = "No available qty to sell"
+                            execution_results.append(execution_result)
+                            continue
+
+                        desired_qty = float(signal.qty) if signal.qty else available_qty
+                        sell_qty = min(desired_qty, available_qty)
+                        sell_qty = round(sell_qty, 6)
+                        if sell_qty <= 0:
+                            logger.warning(
+                                f"🚫 SKIPPING SELL order for {signal.symbol}: "
+                                f"Computed sell qty <= 0 (desired={desired_qty}, available={available_qty})."
+                            )
+                            execution_result.executed = False
+                            execution_result.error = "Invalid sell qty"
+                            execution_results.append(execution_result)
+                            continue
+
+                        if signal.qty and float(signal.qty) > available_qty:
+                            logger.warning(
+                                f"⚠️  Clamping SELL qty for {signal.symbol}: "
+                                f"requested={signal.qty} available={available_qty} using={sell_qty}"
+                            )
+                        signal.qty = sell_qty
                     
                     # CRITICAL FIX 3: Validate position sizing
                     if signal.action == SignalAction.BUY and signal.qty:
@@ -828,7 +878,13 @@ class TradingSystemOrchestrator:
                                 execution_results.append(execution_result)
                                 continue
                         except Exception as e:
-                            logger.warning(f"Could not validate position size for {signal.symbol}: {e}")
+                            logger.error(
+                                f"Refusing BUY for {signal.symbol}: position size could not be checked: {e}"
+                            )
+                            execution_result.executed = False
+                            execution_result.error = f"Position size check failed: {e}"
+                            execution_results.append(execution_result)
+                            continue
                     
                     try:
                         order_request = {
@@ -842,46 +898,37 @@ class TradingSystemOrchestrator:
                             f"Placing {signal.action.value} order: {signal.qty or 1} shares of {signal.symbol}"
                         )
                         
-                        # Use fractional fallback if fractional shares enabled
+                        # Fractional fallback owns any whole-share retry. Do not submit again here.
+                        order_id = None
                         if self.config.enable_fractional_shares and signal.qty and signal.qty != int(signal.qty):
-                            # Use place_order_with_fallback for fractional shares
-                            try:
-                                from models.enums import OrderSide
-                                order_side = OrderSide.BUY if signal.action == SignalAction.BUY else OrderSide.SELL
-                                
-                                order = self.execution_agent.place_order_with_fallback(
-                                    signal.symbol,
-                                    signal.qty,
-                                    order_side,
-                                    'market'
-                                )
-                                
-                                if order:
-                                    execution_result.order_id = order.id if hasattr(order, 'id') else str(order)
-                                    execution_result.fill_price = getattr(order, 'filled_avg_price', None) or signal.price
-                                    execution_result.executed = True
-                                    executed_count += 1
-                                else:
-                                    execution_result.executed = False
-                                    execution_result.error = "Order returned None"
-                                    execution_results.append(execution_result)
-                                    continue
-                            except Exception as e:
-                                logger.error(f"Fractional order failed for {signal.symbol}: {e}, falling back to regular order")
-                                result = self.execution_agent.process(order_request)
-                                execution_result.order_id = result.get('order_id')
-                                execution_result.executed = True
-                                execution_result.fill_price = signal.price
-                                executed_count += 1
+                            from models.enums import OrderSide
+                            order_side = OrderSide.BUY if signal.action == SignalAction.BUY else OrderSide.SELL
+                            order = self.execution_agent.place_order_with_fallback(
+                                signal.symbol,
+                                signal.qty,
+                                order_side,
+                                'market'
+                            )
+                            if not order:
+                                execution_result.executed = False
+                                execution_result.error = "Order was not accepted"
+                                execution_results.append(execution_result)
+                                continue
+                            order_id = order.id if hasattr(order, 'id') else str(order)
+                            execution_result.order_id = order_id
+                            execution_result.fill_price = getattr(order, 'filled_avg_price', None) or None
+                            execution_result.executed = True
+                            executed_count += 1
                         else:
                             result = self.execution_agent.process(order_request)
-                            execution_result.order_id = result.get('order_id')
+                            order_id = result.get('order_id')
+                            execution_result.order_id = order_id
                             execution_result.executed = True
-                            execution_result.fill_price = signal.price
+                            execution_result.fill_price = result.get('fill_price')
                             executed_count += 1
                         
                         logger.info(
-                            f"✅ Order executed for {signal.symbol}: {result.get('order_id', 'N/A')}"
+                            f"✅ Order submitted for {signal.symbol}: {order_id or 'N/A'}"
                         )
                         
                         # Update position tracking after successful order

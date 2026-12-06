@@ -37,8 +37,8 @@ class VolatilityBreakout(BaseStrategy):
         
         # Lookback period for high/low
         lookback = self.config.get('lookback_period', 20)
-        df['PreviousHigh'] = df['high'].rolling(window=lookback).max()
-        df['PreviousLow'] = df['low'].rolling(window=lookback).min()
+        df['PreviousHigh'] = df['high'].rolling(window=lookback).max().shift(1)
+        df['PreviousLow'] = df['low'].rolling(window=lookback).min().shift(1)
         
         current_close = df['close'].iloc[-1]
         current_high = df['high'].iloc[-1]

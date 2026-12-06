@@ -132,14 +132,27 @@ class CircuitBreaker:
             True if equity drop detected and circuit should open
         """
         if self._initial_equity is None:
-            self._initial_equity = current_equity
+            try:
+                from core.session_risk import session_start_equity
+                self._initial_equity = session_start_equity(current_equity)
+            except (OSError, ValueError, TypeError):
+                logger.error("Equity baseline unavailable; opening circuit")
+                self.metrics.equity_drop_detected = True
+                self._open_circuit("Equity baseline unavailable", current_equity)
+                return True
             self._last_equity = current_equity
-            return False
+            if self._initial_equity != current_equity:
+                # Fall through and measure the drop against the saved open.
+                pass
+            else:
+                return False
         
         self._last_equity = current_equity
         
         if self._initial_equity <= 0:
-            return False
+            self.metrics.equity_drop_detected = True
+            self._open_circuit("Non-positive equity baseline", self._initial_equity)
+            return True
         
         drop_pct = (self._initial_equity - current_equity) / self._initial_equity
         
@@ -151,13 +164,17 @@ class CircuitBreaker:
                 )
                 self.metrics.equity_drop_detected = True
                 self._open_circuit("Equity drop", f"{drop_pct:.2%}")
+            elif self.metrics.state != CircuitState.OPEN:
+                self._open_circuit("Equity drop", f"{drop_pct:.2%}")
             return True
         
-        # Reset if equity recovers
+        # Resume only after a real recovery, not after the failure timeout.
         if drop_pct < self.config.equity_drop_threshold * 0.5:
             if self.metrics.equity_drop_detected:
                 logger.info("Equity recovered, resetting drop detection")
                 self.metrics.equity_drop_detected = False
+                if self.metrics.state != CircuitState.CLOSED:
+                    self._close_circuit()
         
         return False
     
@@ -170,6 +187,11 @@ class CircuitBreaker:
     
     def is_open(self) -> bool:
         """Check if circuit is open (trading should stop)."""
+        # Equity halts stay shut until equity recovers. The timeout below is
+        # only for failure-count trips, which are allowed to probe.
+        if self.metrics.equity_drop_detected:
+            return True
+
         # Check if we should transition from OPEN to HALF_OPEN
         if self.metrics.state == CircuitState.OPEN:
             if self.metrics.opened_at:

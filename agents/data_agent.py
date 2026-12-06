@@ -404,6 +404,7 @@ class DataAgent(BaseAgent):
                     )
             
             self.log_info(f"Converted {len(bars)} bars for {symbol} from Alpaca response")
+            bars = self._drop_incomplete_daily_bar(bars, timeframe)
             
             market_data = MarketData(symbol=symbol, bars=bars)
             
@@ -623,6 +624,7 @@ class DataAgent(BaseAgent):
                                 continue
                         
                         if bars:
+                            bars = self._drop_incomplete_daily_bar(bars, timeframe)
                             market_data = MarketData(symbol=symbol, bars=bars)
                             # Cache the result
                             cache_key = f"{symbol}_{timeframe}_{limit}"
@@ -774,8 +776,9 @@ class DataAgent(BaseAgent):
                     timeframe=timeframe
                 ))
             
-            # Create MarketData with both bars and DataFrame
-            market_data = MarketData(symbol=symbol, bars=bars, dataframe=df)
+            # Build the frame from Bar objects so columns are lowercase open/high/low/close.
+            bars = self._drop_incomplete_daily_bar(bars, timeframe)
+            market_data = MarketData(symbol=symbol, bars=bars)
             
             # Validate data quality before returning
             if not self._validate_market_data(market_data, symbol):
@@ -903,6 +906,29 @@ class DataAgent(BaseAgent):
         self.log_debug(f"Data validation passed for {symbol}: {len(data.bars)} bars, latest at {latest_bar.timestamp}")
         return True
     
+    def _drop_incomplete_daily_bar(self, bars: List[Bar], timeframe: str) -> List[Bar]:
+        """Drop today's daily bar while the session is still forming.
+
+        Backtests pass a historical end date, so their last bar is not today
+        and is left in place. A live fetch with end=now includes the session
+        that has not closed.
+        """
+        if timeframe != "1Day" or len(bars) < 2:
+            return bars
+        import pytz
+        from datetime import time as clock_time
+        et = pytz.timezone("US/Eastern")
+        now_et = datetime.now(et)
+        if now_et.time() >= clock_time(16, 0):
+            return bars
+        last_ts = bars[-1].timestamp
+        if last_ts.tzinfo is None:
+            last_ts = pytz.UTC.localize(last_ts)
+        if last_ts.astimezone(et).date() == now_et.date():
+            self.log_info("Dropping the unfinished daily bar from the latest fetch")
+            return bars[:-1]
+        return bars
+
     def get_latest_quote(self, symbol: str) -> Optional[Quote]:
         """
         Get latest quote for a symbol.

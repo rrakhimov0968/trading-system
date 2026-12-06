@@ -6,14 +6,41 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Full-day NYSE closures. Early closes are not listed; the clock still
+# treats those sessions as open until 16:00, and the broker will queue
+# orders that cannot fill after the early close.
+_NYSE_HOLIDAYS = {
+    # 2026
+    datetime(2026, 1, 1).date(),
+    datetime(2026, 1, 19).date(),
+    datetime(2026, 2, 16).date(),
+    datetime(2026, 4, 3).date(),
+    datetime(2026, 5, 25).date(),
+    datetime(2026, 6, 19).date(),
+    datetime(2026, 7, 3).date(),
+    datetime(2026, 9, 7).date(),
+    datetime(2026, 11, 26).date(),
+    datetime(2026, 12, 25).date(),
+    # 2027
+    datetime(2027, 1, 1).date(),
+    datetime(2027, 1, 18).date(),
+    datetime(2027, 2, 15).date(),
+    datetime(2027, 3, 26).date(),
+    datetime(2027, 5, 31).date(),
+    datetime(2027, 6, 18).date(),
+    datetime(2027, 7, 5).date(),
+    datetime(2027, 9, 6).date(),
+    datetime(2027, 11, 25).date(),
+    datetime(2027, 12, 24).date(),
+}
+
 
 def is_market_open(exchange: str = "NYSE", now: Optional[datetime] = None) -> bool:
     """
     Check if US stock market is open (NYSE/NASDAQ hours).
     
-    Hours: 9:30 AM - 4:00 PM ET, Monday-Friday.
-    Excludes US holidays (handled via weekday check only - full holiday
-    calendar would require additional logic).
+    Hours: 9:30 AM inclusive to 4:00 PM exclusive, Eastern, Monday-Friday,
+    excluding the full-day NYSE holidays listed in this module.
     
     Args:
         exchange: Exchange name (currently only NYSE/NASDAQ supported)
@@ -32,12 +59,15 @@ def is_market_open(exchange: str = "NYSE", now: Optional[datetime] = None) -> bo
     # Check if weekday (Monday=0, Friday=4)
     if now_et.weekday() >= 5:  # Saturday (5) or Sunday (6)
         return False
+
+    if now_et.date() in _NYSE_HOLIDAYS:
+        return False
     
-    # Check time
+    # The closing auction is not a time to submit a new market order.
     market_open = time(9, 30)   # 9:30 AM ET
     market_close = time(16, 0)  # 4:00 PM ET
     
-    return market_open <= now_et.time() <= market_close
+    return market_open <= now_et.time() < market_close
 
 
 def get_next_market_open(now: Optional[datetime] = None) -> datetime:
