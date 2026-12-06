@@ -8,9 +8,10 @@ venv/
 env/
 ENV/
 
-# Environment variables
+# Environment variables and local copies of credentials
 .env
-.env.local
+.env.*
+!.env.example
 
 # IDE
 .vscode/
