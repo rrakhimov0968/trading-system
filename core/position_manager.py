@@ -451,10 +451,31 @@ class PositionManager:
                 f"Executing {reason} SELL order: {symbol} x {quantity} shares @ market price"
             )
             
-            # Create order request
-            if self.execution_agent.has_working_order(symbol, OrderSide.SELL):
-                logger.info(f"Exit already working for {symbol}; not sending another sell")
+            # A resting protective stop holds the shares, so it has to be
+            # cancelled before a market exit can be accepted. Only a market or
+            # limit sell already in flight counts as "exit already working".
+            sellable = self.execution_agent.release_for_exit(symbol)
+            if sellable is None:
+                logger.error(
+                    f"❌ {reason} for {symbol} not sent: broker state unknown or the "
+                    f"resting stop could not be cancelled"
+                )
+                return False
+            try:
+                sellable = float(sellable)
+            except (TypeError, ValueError):
+                logger.error(f"❌ {reason} for {symbol} not sent: unreadable sellable quantity")
+                return False
+            if sellable <= 0:
+                logger.info(
+                    f"Nothing to sell for {symbol}: an exit is already working or the position is closed"
+                )
                 return True
+            if sellable < quantity:
+                logger.warning(
+                    f"Exit for {symbol} reduced to the sellable quantity: {quantity} -> {sellable}"
+                )
+            quantity = min(quantity, sellable)
 
             order_request = {
                 "symbol": symbol,

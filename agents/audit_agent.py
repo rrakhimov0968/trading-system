@@ -552,11 +552,26 @@ Write in a professional, engaging style suitable for clients or investors."""
                 "stored_iterations": len(self._iteration_summaries)
             })
         except Exception as e:
+            # The narrative is optional. An unusable key or a stopped Ollama
+            # must not end the trading process, so drop to the deterministic
+            # summary for the rest of this run instead of reporting unhealthy.
+            failed_provider = self.llm_provider
+            self.log_warning(
+                f"Audit LLM ({failed_provider}) is not usable: {e}. "
+                "Continuing with deterministic audit summaries."
+            )
+            self.llm_provider = "none"
+            self.claude_client = None
+            self.ollama_client = None
+            self.model = None
             health.update({
-                "status": "unhealthy",
-                "llm_provider": self.llm_provider,
+                "llm_provider": "none",
+                "model": None,
                 "llm_accessible": False,
-                "error": str(e)
+                "deterministic_mode": True,
+                "llm_failed_provider": failed_provider,
+                "llm_error": str(e),
+                "stored_iterations": len(self._iteration_summaries)
             })
 
         return health

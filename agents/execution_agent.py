@@ -1,4 +1,5 @@
 """Execution agent for trade execution via Alpaca API."""
+import time
 import uuid
 from typing import List, Optional, Dict, Any
 from alpaca.trading.client import TradingClient
@@ -26,6 +27,10 @@ from models.validation import (
 from utils.exceptions import ExecutionError, APIError, ValidationError
 from utils.retry import retry_with_backoff, RetryConfig
 from utils.rate_limiter import get_rate_limiter
+
+
+# Order types that rest below the market to protect a long position.
+_PROTECTIVE_ORDER_TYPES = {"stop", "stop_limit", "trailing_stop"}
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -422,6 +427,99 @@ class ExecutionAgent(BaseAgent):
         except Exception as e:
             self.log_warning(f"Could not rest a stop for {symbol}: {e}")
             return False
+
+    @staticmethod
+    def _order_field(order: Any, *names: str) -> str:
+        """Lower-case string value of the first present enum or string field."""
+        for name in names:
+            raw = getattr(order, name, None)
+            if raw is None:
+                continue
+            value = raw.value if hasattr(raw, "value") else raw
+            if isinstance(value, str) and value:
+                return value.lower()
+        return ""
+
+    def _is_protective_stop(self, order: Any) -> bool:
+        """A resting stop sell, as placed by ensure_protective_stop."""
+        return (
+            self._order_field(order, "side") == "sell"
+            and self._order_field(order, "type", "order_type") in _PROTECTIVE_ORDER_TYPES
+        )
+
+    def release_for_exit(self, symbol: str, wait_seconds: float = 5.0) -> Optional[float]:
+        """
+        Make a position sellable and say how much of it can be sold.
+
+        A resting protective stop holds the shares at the broker, so a market
+        exit sent beside it is rejected. This cancels the stop sells for the
+        symbol, waits for the broker to confirm, and then reads the position.
+
+        Returns:
+            The quantity the broker will let us sell.
+            0.0 when there is nothing to do: the position is gone (the stop
+            filled first), or a market or limit sell is already working.
+            None when the state is unknown or a stop would not cancel. The
+            caller must not send a sell in that case.
+        """
+        try:
+            orders = self.get_open_orders(symbol)
+        except Exception as e:
+            self.log_warning(f"Could not read open orders for {symbol}: {e}. Not exiting blind.")
+            return None
+
+        sells = [o for o in orders if self._order_field(o, "side") == "sell"]
+        stops = [o for o in sells if self._is_protective_stop(o)]
+        if len(sells) > len(stops):
+            self.log_info(f"An exit order is already working for {symbol}; not sending another")
+            return 0.0
+
+        for order in stops:
+            try:
+                self.client.cancel_order_by_id(order.id)
+                self.log_info(f"Cancelling resting stop {order.id} for {symbol} ahead of an exit")
+            except Exception as e:
+                # It may have filled or been cancelled a moment ago. The poll below decides.
+                self.log_warning(f"Cancel request for stop {order.id} on {symbol} failed: {e}")
+
+        if stops:
+            deadline = time.monotonic() + max(wait_seconds, 0.0)
+            while True:
+                try:
+                    remaining = [
+                        o for o in self.get_open_orders(symbol) if self._is_protective_stop(o)
+                    ]
+                except Exception as e:
+                    self.log_warning(f"Could not confirm stop cancel for {symbol}: {e}")
+                    return None
+                if not remaining:
+                    break
+                if time.monotonic() >= deadline:
+                    self.log_error(
+                        f"Stop for {symbol} is still working after {wait_seconds:.0f}s; "
+                        "leaving it in place and not sending an exit"
+                    )
+                    return None
+                time.sleep(0.25)
+
+        try:
+            positions = self.get_positions()
+        except Exception as e:
+            self.log_error(
+                f"Could not read the {symbol} position after releasing its stop: {e}. "
+                "No exit sent; the next stop check rests a new stop."
+            )
+            return None
+
+        for position in positions:
+            if getattr(position, "symbol", None) != symbol:
+                continue
+            qty = _optional_float(getattr(position, "qty_available", None))
+            if qty is None:
+                qty = _optional_float(getattr(position, "qty", None))
+            return max(qty or 0.0, 0.0)
+        self.log_info(f"No {symbol} position at the broker; nothing to exit")
+        return 0.0
     
     def get_positions(self) -> List[Any]:
         """

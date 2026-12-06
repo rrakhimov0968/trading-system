@@ -138,6 +138,25 @@ class OrderTracker:
                 f"Daily count: {total_today}/{self.max_orders_per_day}"
             )
 
+    def track_position(self, symbol: str) -> None:
+        """
+        Start the cooldown for a position found at the broker during reconciliation.
+
+        This is not an order this system placed today, so it does not count
+        against the daily order cap. A symbol that is already tracked keeps
+        its original timestamp.
+        """
+        with self._lock:
+            symbol_upper = symbol.upper()
+            if symbol_upper in self.last_order_time:
+                return
+            self.last_order_time[symbol_upper] = datetime.now()
+            self._save_state()
+            logger.info(
+                f"Tracking existing broker position {symbol_upper} "
+                "(cooldown only, daily order count unchanged)"
+            )
+
     def clear_tracking(self, symbol: Optional[str] = None) -> None:
         """Clear cooldown tracking for a symbol or all symbols (preserves daily cap)."""
         with self._lock:

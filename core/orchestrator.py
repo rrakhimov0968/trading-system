@@ -380,9 +380,10 @@ class TradingSystemOrchestrator:
                     f"⚠️  Broker positions not tracked: {missing_in_tracker} "
                     f"(May have been manually opened)"
                 )
-                # Add to tracker to prevent duplicate orders
+                # Track for the cooldown only. A position that already exists is
+                # not an order placed today and must not use up the daily cap.
                 for symbol in missing_in_tracker:
-                    self.order_tracker.record_order(symbol)
+                    self.order_tracker.track_position(symbol)
             
             # Log position values
             total_position_value = sum(
@@ -868,6 +869,28 @@ class TradingSystemOrchestrator:
                                 f"requested={signal.qty} available={available_qty} using={sell_qty}"
                             )
                         signal.qty = sell_qty
+
+                        # A resting protective stop holds these shares at the broker.
+                        # Cancel it first, then sell only what the broker reports as free.
+                        skip_reason = None
+                        try:
+                            sellable = self.execution_agent.release_for_exit(signal.symbol)
+                            if sellable is None:
+                                skip_reason = "Resting stop could not be released; exit not sent"
+                            else:
+                                sellable = float(sellable)
+                                if sellable <= 0:
+                                    skip_reason = "Exit already working or position closed"
+                                else:
+                                    signal.qty = round(min(sell_qty, sellable), 6)
+                        except Exception as e:
+                            skip_reason = f"Could not release resting stop: {e}"
+                        if skip_reason:
+                            logger.warning(f"🚫 SKIPPING SELL order for {signal.symbol}: {skip_reason}")
+                            execution_result.executed = False
+                            execution_result.error = skip_reason
+                            execution_results.append(execution_result)
+                            continue
                     
                     # CRITICAL FIX 3: Validate position sizing
                     if signal.action == SignalAction.BUY and signal.qty:

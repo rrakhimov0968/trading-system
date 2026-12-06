@@ -866,33 +866,55 @@ class DataAgent(BaseAgent):
         
         latest_bar = data.bars[-1]
         
-        # Check for stale data (more than 10 minutes old for intraday, or 1 day for daily)
-        # For daily data, allow up to 2 days old (weekend/holiday tolerance)
-        now = datetime.now(pytz.UTC) if latest_bar.timestamp.tzinfo else datetime.utcnow()
-        
-        # Determine max age based on timeframe
-        if hasattr(latest_bar, 'timeframe') and latest_bar.timeframe:
-            if 'Day' in latest_bar.timeframe or 'D' in latest_bar.timeframe:
-                max_age = timedelta(days=2)  # Daily data - 2 days tolerance
-            else:
-                max_age = timedelta(minutes=10)  # Intraday - 10 minutes
-        else:
-            # Default to 1 day if timeframe not specified
-            max_age = timedelta(days=1)
-        
+        # Check for stale data.
         bar_time = latest_bar.timestamp
-        if bar_time.tzinfo:
-            bar_time_utc = bar_time.astimezone(pytz.UTC)
-        else:
-            bar_time_utc = pytz.UTC.localize(bar_time)
-        
-        age = now - bar_time_utc
-        if age > max_age:
-            self.log_warning(
-                f"Stale data for {symbol}: latest bar is {age.total_seconds() / 3600:.1f} hours old "
-                f"(max allowed: {max_age.total_seconds() / 3600:.1f} hours)"
+        bar_timeframe = getattr(latest_bar, 'timeframe', None) or ""
+        is_daily = 'Day' in bar_timeframe or 'D' in bar_timeframe
+
+        if is_daily:
+            # A daily series is current when it ends on the last completed
+            # session. Counting hours rejects Friday's bar every Monday and
+            # the pre-holiday bar after every holiday, because the unfinished
+            # bar for today is dropped before this check runs.
+            from core.market_hours import (
+                holiday_calendar_covers,
+                oldest_acceptable_daily_bar_date,
             )
-            return False
+            et = pytz.timezone("US/Eastern")
+            # Alpaca stamps a daily bar at midnight Eastern. A naive stamp is
+            # already a session date and must not be shifted across midnight.
+            bar_date = bar_time.astimezone(et).date() if bar_time.tzinfo else bar_time.date()
+            today_et = datetime.now(et).date()
+            if holiday_calendar_covers(today_et):
+                oldest_ok = oldest_acceptable_daily_bar_date()
+            else:
+                # Past the end of the holiday list a closure cannot be told
+                # from a gap, so fall back to a calendar allowance.
+                oldest_ok = today_et - timedelta(days=5)
+                self.log_warning(
+                    "NYSE holiday list in core/market_hours.py does not cover "
+                    f"{today_et.year}; using a 5-day staleness allowance for daily bars"
+                )
+            if bar_date < oldest_ok:
+                self.log_warning(
+                    f"Stale data for {symbol}: latest daily bar is {bar_date}, "
+                    f"expected {oldest_ok} or later"
+                )
+                return False
+        else:
+            # Intraday bars carry a timeframe; a bar without one keeps the old 1-day rule.
+            max_age = timedelta(minutes=10) if bar_timeframe else timedelta(days=1)
+            if bar_time.tzinfo:
+                bar_time_utc = bar_time.astimezone(pytz.UTC)
+            else:
+                bar_time_utc = pytz.UTC.localize(bar_time)
+            age = datetime.now(pytz.UTC) - bar_time_utc
+            if age > max_age:
+                self.log_warning(
+                    f"Stale data for {symbol}: latest bar is {age.total_seconds() / 3600:.1f} hours old "
+                    f"(max allowed: {max_age.total_seconds() / 3600:.1f} hours)"
+                )
+                return False
         
         # Check for anomalous values
         if latest_bar.volume <= 0:

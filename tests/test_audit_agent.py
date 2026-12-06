@@ -280,7 +280,7 @@ class TestAuditAgentHealthCheck:
     
     @patch('anthropic.Anthropic')
     def test_health_check_failure(self, mock_anthropic, mock_config):
-        """Test health check with LLM failure."""
+        """An unusable audit LLM degrades to deterministic summaries, it does not block startup."""
         mock_client = Mock()
         mock_client.messages.create.side_effect = Exception("Connection error")
         mock_anthropic.return_value = mock_client
@@ -288,6 +288,9 @@ class TestAuditAgentHealthCheck:
         agent = AuditAgent(config=mock_config)
         health = agent.health_check()
         
-        assert health["status"] == "unhealthy"
+        assert health["status"] == "healthy"
         assert health["llm_accessible"] is False
+        assert health["deterministic_mode"] is True
+        assert health["llm_failed_provider"] == "anthropic"
+        assert agent.llm_provider == "none"
 

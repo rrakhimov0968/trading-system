@@ -1,6 +1,6 @@
 """Market hours utilities for US stock exchanges."""
 import pytz
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 import logging
 
@@ -33,6 +33,38 @@ _NYSE_HOLIDAYS = {
     datetime(2027, 11, 25).date(),
     datetime(2027, 12, 24).date(),
 }
+
+
+def is_trading_day(day: date) -> bool:
+    """True for a weekday that is not a listed full-day NYSE holiday."""
+    return day.weekday() < 5 and day not in _NYSE_HOLIDAYS
+
+
+def previous_trading_day(day: date) -> date:
+    """The last trading day strictly before `day`."""
+    candidate = day - timedelta(days=1)
+    while not is_trading_day(candidate):
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def holiday_calendar_covers(day: date) -> bool:
+    """False once `day` is past the last year in the holiday list above."""
+    return day.year <= max(h.year for h in _NYSE_HOLIDAYS)
+
+
+def oldest_acceptable_daily_bar_date(now: Optional[datetime] = None) -> date:
+    """
+    The oldest session a live daily series may end on and still be current.
+
+    That is the last trading day before today in US/Eastern: Friday on a
+    Monday, and the day before a holiday on the morning after it. Today's
+    bar is never required, because it is unfinished during the session.
+    """
+    if now is None:
+        now = datetime.now(pytz.UTC)
+    today_et = now.astimezone(pytz.timezone("US/Eastern")).date()
+    return previous_trading_day(today_et)
 
 
 def is_market_open(exchange: str = "NYSE", now: Optional[datetime] = None) -> bool:
