@@ -1,9 +1,10 @@
 """Configuration management for the trading system."""
 import os
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 
 # Load environment variables once at module level
@@ -86,7 +87,7 @@ class LLMConfig:
         return cls(
             provider="anthropic",
             api_key=api_key,
-            model=os.getenv("ANTHROPIC_MODEL", "claude-3-haiku-20240307"),  # Current working Claude model
+            model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest"),
             max_tokens=int(os.getenv("ANTHROPIC_MAX_TOKENS", "4096"))
         )
     
@@ -100,7 +101,23 @@ class LLMConfig:
             provider="groq",
             api_key=api_key,
             model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),  # Current working Groq model
-            base_url=os.getenv("GROQ_BASE_URL")
+            base_url=os.getenv("GROQ_BASE_URL"),
+            temperature=float(os.getenv("GROQ_TEMPERATURE", "0.0")),
+        )
+
+    @classmethod
+    def ollama_from_env(cls) -> Optional["LLMConfig"]:
+        """Load local Ollama config (runs on Apple Silicon / localhost with zero API fees)."""
+        enabled = os.getenv("ENABLE_OLLAMA", "true").lower() == "true"
+        if not enabled:
+            return None
+        return cls(
+            provider="ollama",
+            api_key="",
+            model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
+            base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
+            max_tokens=int(os.getenv("OLLAMA_MAX_TOKENS", "1024")),
+            temperature=float(os.getenv("OLLAMA_TEMPERATURE", "0.0")),
         )
 
 
@@ -199,12 +216,19 @@ class AppConfig:
     openai: Optional[LLMConfig] = None
     anthropic: Optional[LLMConfig] = None
     groq: Optional[LLMConfig] = None
+    ollama: Optional[LLMConfig] = None
     database: Optional[DatabaseConfig] = None
     data_provider: Optional[DataProviderConfig] = None
     correlation_id_header: str = "X-Correlation-ID"
     # Orchestration settings
-    loop_interval_seconds: int = 60  # How often to run the main loop
+    loop_interval_seconds: int = 60  # Watchdog cadence (stops, drawdown, reconciliation)
+    signal_timeframe: str = "1Day"  # Bar timeframe for strategy signals
+    daily_signal_once_per_session: bool = True  # For 1Day bars, run strategy signals once per ET session
     symbols: List[str] = None  # Symbols to monitor
+    # Strategy agent settings (deterministic by default in from_env; optional local Ollama or Groq)
+    strategy_use_llm: Optional[bool] = None  # None = auto (use configured provider if set, else deterministic)
+    strategy_config: Dict[str, Any] = field(default_factory=dict)  # Forwarded to strategy instances
+    enable_news_veto: bool = False  # Optional local-Ollama pre-trade headline risk veto
     # Quant agent settings
     quant_min_sharpe: float = 0.8  # Minimum Sharpe ratio threshold (lowered from 1.5 for more realistic validation)
     quant_max_drawdown: float = 0.15  # Maximum drawdown threshold (15%, increased from 8% for more realistic validation)
@@ -257,7 +281,15 @@ class AppConfig:
         # Parse symbols list
         symbols_str = os.getenv("SYMBOLS", "AAPL,MSFT,GOOGL")
         symbols = [s.strip().upper() for s in symbols_str.split(",") if s.strip()]
-        
+
+        strategy_config_raw = os.getenv("STRATEGY_CONFIG_JSON", "{}")
+        try:
+            strategy_config = json.loads(strategy_config_raw) if strategy_config_raw else {}
+            if not isinstance(strategy_config, dict):
+                strategy_config = {}
+        except json.JSONDecodeError:
+            strategy_config = {}
+
         config_obj = cls(
             trading_mode=trading_mode,
             log_level=log_level,
@@ -265,10 +297,16 @@ class AppConfig:
             openai=LLMConfig.openai_from_env(),
             anthropic=LLMConfig.anthropic_from_env(),
             groq=LLMConfig.groq_from_env(),
+            ollama=LLMConfig.ollama_from_env(),
             database=DatabaseConfig.from_env(),
             data_provider=data_provider,
             loop_interval_seconds=int(os.getenv("LOOP_INTERVAL_SECONDS", "60")),
+            signal_timeframe=os.getenv("SIGNAL_TIMEFRAME", "1Day"),
+            daily_signal_once_per_session=os.getenv("DAILY_SIGNAL_ONCE_PER_SESSION", "true").lower() == "true",
             symbols=symbols,
+            strategy_use_llm=os.getenv("STRATEGY_USE_LLM", "false").lower() == "true",
+            strategy_config=strategy_config,
+            enable_news_veto=os.getenv("ENABLE_NEWS_VETO", "false").lower() == "true",
             quant_min_sharpe=float(os.getenv("QUANT_MIN_SHARPE", "0.8")),
             quant_max_drawdown=float(os.getenv("QUANT_MAX_DRAWDOWN", "0.15")),
             quant_max_vif=float(os.getenv("QUANT_MAX_VIF", "10.0")),
@@ -302,6 +340,16 @@ class AppConfig:
             regime_sma_period=int(os.getenv("REGIME_SMA_PERIOD", "200"))
         )
         
+        # Fail fast on misconfigured risk bounds (e.g. RISK_MAX_PER_TRADE=2 instead of 0.02)
+        if not (0.0 < config_obj.risk_max_per_trade <= 0.25):
+            raise ValueError(
+                f"RISK_MAX_PER_TRADE must be in (0, 0.25], got {config_obj.risk_max_per_trade}"
+            )
+        if not (0.0 < config_obj.risk_max_daily_loss <= 0.50):
+            raise ValueError(
+                f"RISK_MAX_DAILY_LOSS must be in (0, 0.50], got {config_obj.risk_max_daily_loss}"
+            )
+
         # Tier weights are checked on the object that is actually returned.
         if config_obj.enable_tiered_allocation:
             total_allocation = (

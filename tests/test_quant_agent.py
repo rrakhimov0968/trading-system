@@ -56,8 +56,8 @@ class TestQuantAgentInitialization:
     def test_init_without_llm(self, mock_config):
         """Test initialization without LLM."""
         agent = QuantAgent(config=mock_config)
-        assert agent.min_sharpe == 1.5
-        assert agent.max_drawdown == 0.08
+        assert agent.min_sharpe == 0.8
+        assert agent.max_drawdown == 0.15
         assert agent.use_llm_review is False
     
     def test_init_with_custom_thresholds(self, mock_config):

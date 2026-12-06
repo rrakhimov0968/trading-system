@@ -8,6 +8,7 @@ from agents.base import BaseAgent
 from models.signal import TradingSignal
 from models.audit import IterationSummary, AuditReport, ExecutionResult
 from utils.exceptions import AgentError
+from utils.local_llm import OllamaClient
 
 
 class AuditAgent(BaseAgent):
@@ -32,26 +33,40 @@ class AuditAgent(BaseAgent):
             config: Application configuration. If None, loads from environment.
         """
         super().__init__(config)
-        
-        # Validate Claude configuration (required for AuditAgent)
-        if not self.config.anthropic:
-            raise AgentError(
-                "Anthropic configuration not found. Set ANTHROPIC_API_KEY in environment.",
-                correlation_id=self._correlation_id
+
+        # Provider priority: local Ollama -> Anthropic API -> deterministic summary (zero cost).
+        # Never crash trading startup over an audit narrative API key.
+        self.llm_provider: str = "none"
+        self.claude_client = None
+        self.ollama_client: Optional[OllamaClient] = None
+        self.model: Optional[str] = None
+
+        ollama_cfg = getattr(self.config, "ollama", None)
+        anthropic_cfg = getattr(self.config, "anthropic", None)
+
+        if ollama_cfg is not None:
+            candidate = OllamaClient(
+                base_url=ollama_cfg.base_url or "http://localhost:11434",
+                model=ollama_cfg.model or "qwen2.5:14b",
             )
-        
-        # Initialize Claude client
-        try:
-            from anthropic import Anthropic
-            self.claude_client = Anthropic(api_key=self.config.anthropic.api_key)
-            self.model = self.config.anthropic.model or "claude-3-haiku-20240307"
-            self.log_info(f"AuditAgent initialized with Claude ({self.model})")
-        except Exception as e:
-            error = self.handle_error(e, context={"provider": "anthropic"})
-            raise AgentError(
-                "Failed to initialize Claude client",
-                correlation_id=self._correlation_id
-            ) from error
+            if candidate.is_available():
+                self.ollama_client = candidate
+                self.llm_provider = "ollama"
+                self.model = candidate.model
+                self.log_info(f"AuditAgent initialized with local Ollama ({self.model})")
+
+        if self.llm_provider == "none" and anthropic_cfg is not None:
+            try:
+                from anthropic import Anthropic
+                self.claude_client = Anthropic(api_key=anthropic_cfg.api_key)
+                self.model = anthropic_cfg.model or "claude-3-5-haiku-latest"
+                self.llm_provider = "anthropic"
+                self.log_info(f"AuditAgent initialized with Claude ({self.model})")
+            except Exception as e:
+                self.log_warning(f"Failed to initialize Claude client; falling back to deterministic audit: {e}")
+
+        if self.llm_provider == "none":
+            self.log_info("AuditAgent initialized in deterministic mode (no LLM API key required)")
         
         # Report storage (in production, persist to DB)
         self._iteration_summaries: List[IterationSummary] = []
@@ -179,6 +194,24 @@ class AuditAgent(BaseAgent):
             self.log_warning(f"JSON serialization failed, using fallback: {e}")
             return str(obj)
     
+    def _generate_text(self, prompt: str, max_tokens: int = 1000) -> Optional[str]:
+        """Generate narrative text via local Ollama or Anthropic; returns None in deterministic mode."""
+        if self.llm_provider == "ollama" and self.ollama_client is not None:
+            return self.ollama_client.chat(
+                prompt=prompt,
+                system="You are a concise, factual trading operations auditor. Report only the provided metrics.",
+                temperature=0.2,
+                max_tokens=max_tokens,
+            )
+        if self.llm_provider == "anthropic" and self.claude_client is not None:
+            message = self.claude_client.messages.create(
+                model=self.model,
+                max_tokens=max_tokens,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return message.content[0].text if message.content else None
+        return None
+
     def _generate_narrative(
         self,
         iteration_summary: IterationSummary,
@@ -240,26 +273,23 @@ Generate a concise, professional narrative (2-3 paragraphs) that:
 
 Write in a clear, professional tone suitable for stakeholders or clients."""
         
+        fallback = (
+            f"Iteration {iteration_summary.iteration_number} processed "
+            f"{iteration_summary.signals_generated} signals across "
+            f"{len(iteration_summary.symbols_processed)} symbols. "
+            f"{iteration_summary.signals_executed} trades were executed successfully."
+        )
+        if self.llm_provider == "none":
+            return fallback
+
         try:
-            message = self.claude_client.messages.create(
-                model=self.model,
-                max_tokens=1000,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            
-            narrative = message.content[0].text if message.content else "Failed to generate narrative"
+            narrative = self._generate_text(prompt, max_tokens=1000)
             self.log_debug("Narrative generated successfully")
-            return narrative
-            
+            return narrative or fallback
+
         except Exception as e:
-            self.log_exception("Failed to generate narrative with Claude", e)
-            # Fallback to basic summary
-            return (
-                f"Iteration {iteration_summary.iteration_number} processed "
-                f"{iteration_summary.signals_generated} signals across "
-                f"{len(iteration_summary.symbols_processed)} symbols. "
-                f"{iteration_summary.signals_executed} trades were executed successfully."
-            )
+            self.log_exception(f"Failed to generate narrative with {self.llm_provider}", e)
+            return fallback
     
     def _calculate_metrics(
         self,
@@ -335,14 +365,7 @@ Metrics:
 Provide brief, actionable recommendations (2-3 bullet points) to improve system performance."""
             
             try:
-                message = self.claude_client.messages.create(
-                    model=self.model,
-                    max_tokens=300,
-                    messages=[{"role": "user", "content": prompt}]
-                )
-                
-                recommendations = message.content[0].text if message.content else None
-                return recommendations
+                return self._generate_text(prompt, max_tokens=300)
             except Exception as e:
                 self.log_debug(f"Failed to generate recommendations: {e}")
         
@@ -393,15 +416,13 @@ Generate a professional daily summary (3-4 paragraphs) covering:
 
 Write for stakeholders or clients."""
         
+        deterministic_daily = (
+            f"Daily summary: {len(today_summaries)} iteration(s), "
+            f"{total_signals} signals generated, {total_executed} trades executed, "
+            f"{total_errors} errors."
+        )
         try:
-            message = self.claude_client.messages.create(
-                model=self.model,
-                max_tokens=1500,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            
-            summary = message.content[0].text if message.content else "Failed to generate daily summary"
-            
+            summary = self._generate_text(prompt, max_tokens=1500) or deterministic_daily
             return AuditReport(
                 report_type="daily",
                 timestamp=datetime.now(),
@@ -418,8 +439,13 @@ Write for stakeholders or clients."""
             return AuditReport(
                 report_type="daily",
                 timestamp=datetime.now(),
-                summary=f"Daily report generation failed: {str(e)}",
-                metrics={}
+                summary=deterministic_daily,
+                metrics={
+                    "iterations": len(today_summaries),
+                    "total_signals": total_signals,
+                    "total_executed": total_executed,
+                    "total_errors": total_errors
+                }
             )
     
     def generate_weekly_report(self) -> AuditReport:
@@ -471,15 +497,13 @@ Generate a comprehensive weekly report (4-5 paragraphs) covering:
 
 Write in a professional, engaging style suitable for clients or investors."""
         
+        deterministic_weekly = (
+            f"Weekly summary: {len(week_summaries)} iteration(s), "
+            f"{total_signals} signals generated, {total_executed} trades executed, "
+            f"avg approval rate {avg_approval_rate:.2%}."
+        )
         try:
-            message = self.claude_client.messages.create(
-                model=self.model,
-                max_tokens=2000,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            
-            summary = message.content[0].text if message.content else "Failed to generate weekly summary"
-            
+            summary = self._generate_text(prompt, max_tokens=2000) or deterministic_weekly
             return AuditReport(
                 report_type="weekly",
                 timestamp=datetime.now(),
@@ -496,24 +520,33 @@ Write in a professional, engaging style suitable for clients or investors."""
             return AuditReport(
                 report_type="weekly",
                 timestamp=datetime.now(),
-                summary=f"Weekly report generation failed: {str(e)}",
-                metrics={}
+                summary=deterministic_weekly,
+                metrics={
+                    "iterations": len(week_summaries),
+                    "total_signals": total_signals,
+                    "total_executed": total_executed,
+                    "avg_approval_rate": avg_approval_rate
+                }
             )
     
     def health_check(self) -> Dict[str, Any]:
-        """Check agent health by testing Claude connection."""
+        """Check agent health."""
         health = super().health_check()
-        
-        try:
-            # Simple test call to Claude
-            test_message = self.claude_client.messages.create(
-                model=self.model,
-                max_tokens=10,
-                messages=[{"role": "user", "content": "Say 'OK'"}]
-            )
-            
+
+        if self.llm_provider == "none":
             health.update({
-                "llm_provider": "anthropic",
+                "llm_provider": "none",
+                "model": None,
+                "llm_accessible": False,
+                "deterministic_mode": True,
+                "stored_iterations": len(self._iteration_summaries)
+            })
+            return health
+
+        try:
+            self._generate_text("Say 'OK'", max_tokens=10)
+            health.update({
+                "llm_provider": self.llm_provider,
                 "model": self.model,
                 "llm_accessible": True,
                 "stored_iterations": len(self._iteration_summaries)
@@ -521,10 +554,10 @@ Write in a professional, engaging style suitable for clients or investors."""
         except Exception as e:
             health.update({
                 "status": "unhealthy",
-                "llm_provider": "anthropic",
+                "llm_provider": self.llm_provider,
                 "llm_accessible": False,
                 "error": str(e)
             })
-        
+
         return health
 

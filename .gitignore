@@ -29,6 +29,7 @@ data/raw/
 *.db
 *.sqlite
 state/
+reports/
 
 # OS
 .DS_Store

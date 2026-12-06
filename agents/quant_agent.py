@@ -173,31 +173,41 @@ class QuantAgent(BaseAgent):
             )
             signal.confidence *= 0.8  # Reduce confidence by 20%
         
-        # Check 2: Multicollinearity (if we have OHLC data)
-        ohlc_cols = ['open', 'high', 'low', 'close']
-        if all(col in df.columns for col in ohlc_cols):
+        # Check 2: Multicollinearity on stationary, distinct features (with intercept)
+        if 'close' in df.columns and len(df) >= 25:
             try:
-                # Use subset of recent data for VIF calculation
-                ohlc_data = df[ohlc_cols].tail(50).values
-                
-                if len(ohlc_data) > ohlc_data.shape[1]:  # Need more rows than columns
+                ret_1 = df['close'].pct_change(1)
+                ret_5 = df['close'].pct_change(5)
+                vol_col = df['volume'].pct_change(1) if 'volume' in df.columns else pd.Series(0.0, index=df.index)
+                features = pd.DataFrame({
+                    'const': 1.0,
+                    'ret_1': ret_1,
+                    'ret_5': ret_5,
+                    'vol_chg': vol_col,
+                }).replace([np.inf, -np.inf], np.nan).dropna().tail(50)
+
+                # Only evaluate non-constant feature columns (skip const at index 0)
+                active_cols = ['const'] + [
+                    c for c in ('ret_1', 'ret_5', 'vol_chg')
+                    if features[c].std() > 1e-10
+                ]
+                if len(active_cols) >= 3 and len(features) > len(active_cols) + 2:
+                    matrix = features[active_cols].values
                     vif_scores = []
-                    for i in range(ohlc_data.shape[1]):
-                        try:
-                            vif = variance_inflation_factor(ohlc_data, i)
-                            vif_scores.append(vif)
-                        except Exception:
-                            continue
-                    
+                    for i in range(1, matrix.shape[1]):
+                        vif = variance_inflation_factor(matrix, i)
+                        if np.isfinite(vif):
+                            vif_scores.append(float(vif))
+
                     if vif_scores:
                         max_vif = max(vif_scores)
                         if max_vif > self.max_vif:
-                            raise QuantError(
-                                f"High multicollinearity in data for {signal.symbol}: "
-                                f"max VIF {max_vif:.2f} > {self.max_vif}"
+                            self.log_warning(
+                                f"Elevated feature multicollinearity for {signal.symbol}: "
+                                f"max VIF {max_vif:.2f} > {self.max_vif}; reducing confidence"
                             )
+                            signal.confidence *= 0.85
             except Exception as e:
-                # VIF calculation can fail with insufficient data, log and continue
                 self.log_debug(f"VIF calculation skipped for {signal.symbol}: {e}")
         
         # Check 3: Regime consistency (volatility stability)
@@ -255,12 +265,23 @@ class QuantAgent(BaseAgent):
             self.log_warning(f"Insufficient data for confidence validation: {signal.symbol}")
             return
         
-        # Calculate Sharpe ratio (annualized)
-        mean_return = returns.mean()
-        std_return = returns.std()
-        
+        # Infer annualization factor from bar spacing (defaults to 252 trading days)
+        periods_per_year = 252.0
+        if isinstance(df.index, pd.DatetimeIndex) and len(df.index) >= 3:
+            median_delta = df.index.to_series().diff().dropna().median()
+            if pd.notna(median_delta):
+                hours = median_delta.total_seconds() / 3600.0
+                if 0 < hours <= 2.0:
+                    periods_per_year = 252.0 * (6.5 / hours)
+
+        # Calculate excess-return annualized Sharpe ratio (4% annual risk-free rate)
+        rf_per_period = 0.04 / periods_per_year
+        excess_returns = returns - rf_per_period
+        mean_return = excess_returns.mean()
+        std_return = excess_returns.std()
+
         if std_return > 0:
-            sharpe = (mean_return / std_return) * np.sqrt(252)  # Annualized for daily returns
+            sharpe = (mean_return / std_return) * np.sqrt(periods_per_year)
         else:
             sharpe = 0.0
         

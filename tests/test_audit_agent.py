@@ -63,14 +63,15 @@ class TestAuditAgentInitialization:
     """Test AuditAgent initialization."""
     
     def test_init_without_anthropic_config(self):
-        """Test that initialization fails without Anthropic config."""
+        """Test that initialization falls back cleanly to deterministic mode without API keys."""
         config = Mock(spec=AppConfig)
         config.anthropic = None
-        
-        with pytest.raises(AgentError) as exc_info:
-            AuditAgent(config=config)
-        
-        assert "Anthropic configuration not found" in str(exc_info.value)
+        config.ollama = None
+        config.database = None
+
+        agent = AuditAgent(config=config)
+        assert agent.llm_provider == "none"
+        assert agent.claude_client is None
     
     @patch('anthropic.Anthropic')
     def test_init_success(self, mock_anthropic, mock_config):
@@ -89,13 +90,15 @@ class TestAuditAgentInitialization:
         """Test initialization with default model."""
         config = Mock(spec=AppConfig)
         config.anthropic = LLMConfig(provider="anthropic", api_key="test-key", model=None)
+        config.ollama = None
+        config.database = None
         
         mock_client = Mock()
         mock_anthropic.return_value = mock_client
         
         agent = AuditAgent(config=config)
         
-        assert agent.model == "claude-3-haiku-20240307"  # Default (updated)
+        assert agent.model == "claude-3-5-haiku-latest"
 
 
 class TestAuditAgentProcess:

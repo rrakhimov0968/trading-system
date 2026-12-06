@@ -16,6 +16,7 @@ from models.market_data import MarketData
 from models.signal import TradingSignal, SignalAction
 from models.llm_schemas import LLMStrategySelection
 from utils.exceptions import AgentError, StrategyError
+from utils.local_llm import OllamaClient
 from utils.retry import retry_with_backoff, RetryConfig
 from pydantic import ValidationError
 from core.strategies import STRATEGY_REGISTRY, BaseStrategy
@@ -46,26 +47,47 @@ class StrategyAgent(BaseAgent):
             config: Application configuration. If None, loads from environment.
         """
         super().__init__(config)
-        
-        # Validate Groq configuration
-        if not self.config.groq:
-            raise AgentError(
-                "Groq configuration not found. Set GROQ_API_KEY in environment.",
-                correlation_id=self._correlation_id
+
+        # Deterministic regime routing is the default in production (STRATEGY_USE_LLM=false).
+        # If strategy_use_llm is explicitly True, or None with a provider configured, use Ollama -> Groq.
+        use_llm_flag = getattr(self.config, "strategy_use_llm", None)
+        ollama_cfg = getattr(self.config, "ollama", None)
+        groq_cfg = getattr(self.config, "groq", None)
+        self.use_llm: bool = (
+            bool(use_llm_flag)
+            if use_llm_flag is not None
+            else (ollama_cfg is not None or groq_cfg is not None)
+        )
+        self.llm_provider: str = "deterministic"
+        self.groq_client = None
+        self.ollama_client: Optional[OllamaClient] = None
+        self.model: Optional[str] = None
+        self.temperature: float = 0.0
+
+        if self.use_llm and ollama_cfg is not None:
+            candidate = OllamaClient(
+                base_url=ollama_cfg.base_url or "http://localhost:11434",
+                model=ollama_cfg.model or "qwen2.5:14b",
             )
-        
-        # Initialize Groq client
-        try:
-            self.groq_client = Groq(api_key=self.config.groq.api_key)
-            self.model = self.config.groq.model or "llama-3.3-70b-versatile"
-            self.temperature = self.config.groq.temperature
-            self.log_info(f"StrategyAgent initialized with Groq ({self.model})")
-        except Exception as e:
-            error = self.handle_error(e, context={"provider": "groq"})
-            raise StrategyError(
-                "Failed to initialize Groq client",
-                correlation_id=self._correlation_id
-            ) from error
+            if candidate.is_available():
+                self.ollama_client = candidate
+                self.llm_provider = "ollama"
+                self.model = candidate.model
+                self.temperature = float(getattr(ollama_cfg, "temperature", 0.0))
+                self.log_info(f"StrategyAgent initialized with local Ollama ({self.model})")
+
+        if self.use_llm and self.llm_provider == "deterministic" and groq_cfg is not None:
+            try:
+                self.groq_client = Groq(api_key=groq_cfg.api_key)
+                self.model = groq_cfg.model or "llama-3.3-70b-versatile"
+                self.temperature = float(getattr(groq_cfg, "temperature", 0.0))
+                self.llm_provider = "groq"
+                self.log_info(f"StrategyAgent initialized with Groq ({self.model})")
+            except Exception as e:
+                self.log_warning(f"Failed to initialize Groq client; using deterministic strategy routing: {e}")
+
+        if self.llm_provider == "deterministic":
+            self.log_info("StrategyAgent initialized in deterministic mode (no LLM required)")
     
     def process(self, market_data: Dict[str, MarketData]) -> List[TradingSignal]:
         """
@@ -268,6 +290,9 @@ class StrategyAgent(BaseAgent):
         Returns:
             Dictionary with selected strategy and reasoning
         """
+        if self.llm_provider == "deterministic":
+            return self._deterministic_fallback(symbol, context)
+
         # Prepare prompt for LLM with strategy descriptions
         strategy_descriptions = {
             "TrendFollowing": "Moving average crossover (MA50/MA200) - good for trending markets",
@@ -325,26 +350,36 @@ IMPORTANT:
 """
         
         try:
-            self.log_debug(f"Calling Groq LLM for {symbol} strategy selection")
-            
-            completion = self.groq_client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a professional trading strategy selector. You analyze market context and select the best strategy from a predefined list. You always respond in valid JSON format."
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt
-                    }
-                ],
-                temperature=self.temperature,
-                max_tokens=500,
-                response_format={"type": "json_object"}
-            )
-            
-            response_text = completion.choices[0].message.content
+            if self.llm_provider == "ollama" and self.ollama_client is not None:
+                self.log_debug(f"Calling local Ollama ({self.model}) for {symbol} strategy selection")
+                response_text = self.ollama_client.chat(
+                    prompt=prompt,
+                    system="You are a professional trading strategy selector. You analyze market context and select the best strategy from a predefined list. You always respond in valid JSON format.",
+                    json_mode=True,
+                    temperature=self.temperature,
+                    max_tokens=500,
+                )
+            elif self.groq_client is not None:
+                self.log_debug(f"Calling Groq LLM for {symbol} strategy selection")
+                completion = self.groq_client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are a professional trading strategy selector. You analyze market context and select the best strategy from a predefined list. You always respond in valid JSON format."
+                        },
+                        {
+                            "role": "user",
+                            "content": prompt
+                        }
+                    ],
+                    temperature=self.temperature,
+                    max_tokens=500,
+                    response_format={"type": "json_object"}
+                )
+                response_text = completion.choices[0].message.content
+            else:
+                return self._deterministic_fallback(symbol, context)
             self.log_debug(f"LLM response for {symbol}", response=response_text)
             
             # Parse and validate JSON response using Pydantic schema
@@ -455,8 +490,10 @@ IMPORTANT:
                 )
                 strategy_class = STRATEGY_REGISTRY.get("TrendFollowing")
             
-            # Instantiate strategy with config
-            strategy_config = self.config.__dict__.get("strategy_config", {})
+            # Instantiate strategy with configured parameters (if any)
+            strategy_config = getattr(self.config, "strategy_config", None) or {}
+            if not isinstance(strategy_config, dict):
+                strategy_config = {}
             strategy: BaseStrategy = strategy_class(config=strategy_config)
             
             # Generate signal using concrete strategy implementation
@@ -503,17 +540,34 @@ IMPORTANT:
             return None
     
     def health_check(self) -> Dict[str, Any]:
-        """Check agent health by testing Groq connection."""
+        """Check agent health."""
         health = super().health_check()
-        
+
+        if self.llm_provider == "deterministic":
+            health.update({
+                "llm_provider": "deterministic",
+                "model": None,
+                "llm_accessible": True,
+            })
+            return health
+
         try:
+            if self.llm_provider == "ollama" and self.ollama_client is not None:
+                accessible = self.ollama_client.is_available()
+                health.update({
+                    "llm_provider": "ollama",
+                    "model": self.model,
+                    "llm_accessible": accessible,
+                    "status": "healthy" if accessible else "degraded",
+                })
+                return health
+
             # Simple test call to Groq
-            test_completion = self.groq_client.chat.completions.create(
+            self.groq_client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "user", "content": "Say 'OK'"}],
                 max_tokens=10
             )
-            
             health.update({
                 "llm_provider": "groq",
                 "model": self.model,
@@ -522,10 +576,10 @@ IMPORTANT:
         except Exception as e:
             health.update({
                 "status": "unhealthy",
-                "llm_provider": "groq",
+                "llm_provider": self.llm_provider,
                 "llm_accessible": False,
                 "error": str(e)
             })
-        
+
         return health
 

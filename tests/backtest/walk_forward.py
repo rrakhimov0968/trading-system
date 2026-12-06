@@ -85,7 +85,22 @@ class WalkForwardAnalyzer:
                 f"({len(period_data)} days)"
             )
             
+            original_ohlc = getattr(self.engine, 'ohlc_data', None)
             try:
+                # Slice engine OHLC to this fold's dates so stops cannot leak future volatility.
+                if isinstance(original_ohlc, dict):
+                    sliced_ohlc = {}
+                    for field_name, sym_map in original_ohlc.items():
+                        if isinstance(sym_map, dict):
+                            sliced_ohlc[field_name] = {
+                                sym: series.reindex(period_data.index)
+                                if hasattr(series, 'reindex') else series
+                                for sym, series in sym_map.items()
+                            }
+                        else:
+                            sliced_ohlc[field_name] = sym_map
+                    self.engine.ohlc_data = sliced_ohlc
+
                 # Generate signals
                 entries, exits = self.engine.generate_signals_from_strategy(
                     strategy_class,
@@ -96,18 +111,25 @@ class WalkForwardAnalyzer:
                 # Run backtest
                 portfolio = self.engine.run_backtest(period_data, entries, exits)
                 
-                # Calculate metrics
-                total_return = portfolio.total_return() * 100
-                sharpe = portfolio.sharpe_ratio(risk_free=self.engine.risk_free_rate / 252)
-                max_dd = portfolio.max_drawdown() * 100
+                # Safely convert Series (multi-symbol) or scalar metrics to floats
+                def _to_scalar(val) -> float:
+                    if isinstance(val, pd.Series):
+                        cleaned = val.replace([np.inf, -np.inf], np.nan).dropna()
+                        return float(cleaned.mean()) if len(cleaned) > 0 else 0.0
+                    val_f = float(val)
+                    return val_f if np.isfinite(val_f) else 0.0
+
+                total_return = _to_scalar(portfolio.total_return()) * 100
+                sharpe = _to_scalar(portfolio.sharpe_ratio(risk_free=self.engine.risk_free_rate / 252))
+                max_dd = abs(_to_scalar(portfolio.max_drawdown())) * 100
                 
                 period_result = {
                     'period': period_info['period'],
                     'start_date': period_info['start_date'],
                     'end_date': period_info['end_date'],
-                    'total_return': float(total_return),
-                    'sharpe_ratio': float(sharpe),
-                    'max_drawdown': float(max_dd),
+                    'total_return': total_return,
+                    'sharpe_ratio': sharpe,
+                    'max_drawdown': max_dd,
                     'passed': (
                         sharpe >= self.engine.min_sharpe and
                         max_dd <= self.engine.max_drawdown_threshold * 100
@@ -118,6 +140,9 @@ class WalkForwardAnalyzer:
                 
             except Exception as e:
                 logger.exception(f"Error in period {period_info['period']}: {e}")
+            finally:
+                if original_ohlc is not None:
+                    self.engine.ohlc_data = original_ohlc
                 continue
         
         # Analyze consistency

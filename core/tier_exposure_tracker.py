@@ -87,7 +87,8 @@ class TierExposureTracker:
             for pos in positions:
                 symbol = pos.symbol
                 if self.symbol_tier_mapping.get(symbol) == tier:
-                    position_value = float(pos.qty) * float(pos.current_price)
+                    # Gross exposure: short positions must not offset longs to hide risk.
+                    position_value = abs(float(pos.qty)) * float(pos.current_price)
                     tier_value += position_value
                     tier_positions.append(symbol)
             
@@ -247,10 +248,10 @@ class TierExposureTracker:
             symbol: Symbol for logging
         """
         with self._lock:
-            # Safeguard against double-release (optional hardening)
+            # Safeguard against double-release: refuse to subtract another symbol's reservation.
             if tier not in self._reserved_symbols or symbol not in self._reserved_symbols[tier]:
                 logger.error(
-                    f"🚨 Double-release detected: {symbol} ({tier}) was not reserved",
+                    f"🚨 Double-release detected: {symbol} ({tier}) was not reserved; ignoring",
                     extra={
                         "symbol": symbol,
                         "tier": tier,
@@ -259,9 +260,8 @@ class TierExposureTracker:
                         "current_reserved": self._reserved_exposures.get(tier, 0.0)
                     }
                 )
-                # Don't throw - allow release to continue for resilience
-                # This is just for forensic debugging
-            
+                return
+
             current_reserved = self._reserved_exposures.get(tier, 0.0)
             new_reserved = max(0.0, current_reserved - value)
             self._reserved_exposures[tier] = new_reserved
@@ -274,6 +274,12 @@ class TierExposureTracker:
                 f"🔓 {symbol} ({tier}): Released ${value:,.0f}. "
                 f"Remaining reserved for {tier}: ${self._reserved_exposures[tier]:,.0f}"
             )
+
+    def clear_reservations(self) -> None:
+        """Reset per-iteration reservations once broker positions are refreshed."""
+        with self._lock:
+            self._reserved_exposures.clear()
+            self._reserved_symbols.clear()
     
     async def reserve_exposure_async(
         self,
@@ -296,12 +302,8 @@ class TierExposureTracker:
         Returns:
             (approved: bool, reason: str)
         """
-        if self._async_lock:
-            async with self._async_lock:
-                return self._reserve_exposure_internal(tier, proposed_value, current_tier_exposure, account_value, symbol)
-        else:
-            # Fallback to sync lock if async lock not available
-            return self.reserve_exposure(tier, proposed_value, current_tier_exposure, account_value, symbol)
+        # Delegate to the single threading.Lock so sync and async callers cannot race.
+        return self.reserve_exposure(tier, proposed_value, current_tier_exposure, account_value, symbol)
     
     def _reserve_exposure_internal(
         self,
@@ -352,12 +354,8 @@ class TierExposureTracker:
         return True, "Reserved"
     
     async def release_exposure_async(self, tier: str, value: float, symbol: str) -> None:
-        """Async version of release_exposure."""
-        if self._async_lock:
-            async with self._async_lock:
-                self._release_exposure_internal(tier, value, symbol)
-        else:
-            self.release_exposure(tier, value, symbol)
+        """Async version of release_exposure (shares the same lock as sync)."""
+        self.release_exposure(tier, value, symbol)
     
     def _release_exposure_internal(self, tier: str, value: float, symbol: str) -> None:
         """Internal method called within lock."""

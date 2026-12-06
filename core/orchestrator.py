@@ -85,7 +85,12 @@ class TradingSystemOrchestrator:
         
         # Initialize order tracker to prevent duplicate orders
         from core.order_tracker import OrderTracker
-        self.order_tracker = OrderTracker(cooldown_minutes=1440)  # 24 hour cooldown
+        self.order_tracker = OrderTracker(
+            cooldown_minutes=1440,
+            max_orders_per_day=int(os.getenv("MAX_ORDERS_PER_DAY", "10")),
+        )
+        from core.signal_schedule import SignalSchedule
+        self.signal_schedule = SignalSchedule()
         
         # Initialize agents
         logger.info("Initializing agents...")
@@ -292,10 +297,14 @@ class TradingSystemOrchestrator:
             equity = float(account.equity) if hasattr(account, 'equity') else 0.0
             cash = float(account.cash) if hasattr(account, 'cash') else 0.0
             buying_power = float(account.buying_power) if hasattr(account, 'buying_power') else 0.0
-            
+
+            if equity <= 0:
+                logger.error(f"🚫 ACCOUNT EQUITY IS NOT POSITIVE (${equity:,.2f}) - STOPPING TRADING")
+                return False
+
             # Check 1: Equity hasn't dropped more than 20% from initial
             initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "100000"))
-            if equity > 0 and initial_equity > 0:
+            if initial_equity > 0:
                 current_drawdown = (initial_equity - equity) / initial_equity
                 
                 if current_drawdown > 0.20:
@@ -570,9 +579,8 @@ class TradingSystemOrchestrator:
                     signals = validated_signals
                     logger.info(f"Quantitative validation completed: {len(signals)} signals validated")
                 except Exception as e:
-                    logger.error(f"QuantAgent failed: {e}", exc_info=True)
-                    logger.warning("Continuing with unvalidated signals due to QuantAgent failure")
-                    # Continue with original signals
+                    logger.error(f"QuantAgent failed: {e}. Refusing to execute unvalidated signals.", exc_info=True)
+                    signals = []
             
             # Step 4: Risk Agent validates trades and calculates position sizing
             if signals:
@@ -669,6 +677,7 @@ class TradingSystemOrchestrator:
                 tier_exposures = None
                 if self.tier_tracker and account_value:
                     try:
+                        self.tier_tracker.clear_reservations()
                         tier_exposures = self.tier_tracker.calculate_tier_exposure(current_positions, account_value)
                         self.tier_tracker.log_tier_status(tier_exposures)
                     except Exception as e:

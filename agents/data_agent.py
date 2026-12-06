@@ -86,6 +86,18 @@ class DataAgent(BaseAgent):
             # Yahoo Finance requires no initialization
             self.log_info(f"DataAgent initialized with Yahoo Finance provider")
     
+    @staticmethod
+    def _make_cache_key(
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        start_date: Optional[datetime],
+        end_date: Optional[datetime],
+    ) -> str:
+        start_tag = start_date.strftime("%Y%m%d%H%M") if start_date else "none"
+        end_tag = end_date.strftime("%Y%m%d%H%M") if end_date else "none"
+        return f"{symbol}_{timeframe}_{limit}_{start_tag}_{end_tag}"
+
     def process(
         self, 
         symbols: List[str], 
@@ -133,7 +145,9 @@ class DataAgent(BaseAgent):
                 validated_symbol = validate_symbol(symbol)
                 
                 # Check cache first
-                cache_key = f"{validated_symbol}_{timeframe}_{limit}"
+                cache_key = self._make_cache_key(
+                    validated_symbol, timeframe, limit, start_date, end_date
+                )
                 cached_data = self._get_from_cache(cache_key)
                 if cached_data:
                     self.log_debug(f"Using cached data for {validated_symbol}")
@@ -481,7 +495,9 @@ class DataAgent(BaseAgent):
             symbols_to_fetch = []
             
             for symbol in validated_symbols:
-                cache_key = f"{symbol}_{timeframe}_{limit}"
+                cache_key = self._make_cache_key(
+                    symbol, timeframe, limit, start_date, end_date
+                )
                 cached_data = self._get_from_cache(cache_key)
                 if cached_data:
                     self.log_debug(f"Using cached data for {symbol}")
@@ -626,8 +642,13 @@ class DataAgent(BaseAgent):
                         if bars:
                             bars = self._drop_incomplete_daily_bar(bars, timeframe)
                             market_data = MarketData(symbol=symbol, bars=bars)
+                            if not self._validate_market_data(market_data, symbol):
+                                self.log_warning(f"Batch data validation failed for {symbol}; skipping")
+                                continue
                             # Cache the result
-                            cache_key = f"{symbol}_{timeframe}_{limit}"
+                            cache_key = self._make_cache_key(
+                                symbol, timeframe, limit, start_date, end_date
+                            )
                             self._cache_data(cache_key, market_data)
                             results[symbol] = market_data
                             self.log_info(f"Fetched {len(bars)} bars for {symbol} from batch request")

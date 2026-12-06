@@ -146,11 +146,9 @@ class PositionManager:
                     strategy_info = strategy_map.get(symbol, {})
                     strategy_name = strategy_info.get('strategy_name', 'Unknown')
                     
-                    # Skip positions with SYNCED_FROM_ALPACA strategy (manually closed positions)
-                    # These are SELL orders that were manually executed and synced from Alpaca
+                    # Open broker positions always need stop protection even if they were synced.
                     if strategy_name == 'SYNCED_FROM_ALPACA':
-                        logger.debug(f"Skipping position {symbol} - manually closed (SYNCED_FROM_ALPACA)")
-                        continue
+                        strategy_name = 'Unknown'
                     
                     logger.debug(
                         f"Position {symbol} ({strategy_name}): Entry=${entry_price:.2f}, "
@@ -312,11 +310,10 @@ class PositionManager:
                         if current_rsi > 70:
                             return {"reason": f"RSI {current_rsi:.2f} > 70 - Target reached (mean reversion complete)"}
                         
-                        # Check for new low (failure case)
-                        recent_low = df['low'].iloc[-20:].min()  # Last 20 days
-                        entry_low = df[df.index <= df.index[df['close'] <= entry_price].max() if len(df[df['close'] <= entry_price]) > 0 else -1]['low'].min()
-                        if entry_low and recent_low < entry_low * 0.98:  # 2% below entry low
-                            return {"reason": f"New low ${recent_low:.2f} - Mean reversion failing"}
+                        # Check for breakdown below entry level (failure case)
+                        recent_low = float(df['low'].iloc[-20:].min())
+                        if entry_price > 0 and recent_low < entry_price * 0.96:
+                            return {"reason": f"New low ${recent_low:.2f} (>4% below entry ${entry_price:.2f}) - Mean reversion failing"}
             
             # Breakout failure needs the channel level from the entry bar.
             # Price sitting inside today's channel is the normal case, so it is

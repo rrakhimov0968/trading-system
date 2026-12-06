@@ -152,6 +152,12 @@ class TieredPositionSizer:
                 'reason': f'Invalid account value: {account_value}',
                 'error': 'Account value must be > 0'
             }
+        if current_price is None or current_price <= 0:
+            return None, {
+                'skipped': True,
+                'reason': f'Invalid price: {current_price}',
+                'error': 'Price must be > 0'
+            }
         if tier not in self.tier_configs:
             logger.error(f"Unknown tier: {tier}. Valid tiers: {list(self.tier_configs.keys())}")
             return None, {'error': f'Unknown tier: {tier}', 'skipped': True}
@@ -178,12 +184,11 @@ class TieredPositionSizer:
         # Calculate base position value (equal weight within tier)
         base_position_value = tier_capital / active_symbols
         
-        # SAFETY FIX 3: Enforce tier cap (max position % within tier)
+        # Apply market regime risk scalar BEFORE enforcing the tier cap so a
+        # bull-market scalar (> 1.0) can never breach max_position_pct.
+        scaled_position_value = base_position_value * max(0.0, float(regime_scalar))
         max_position_value_in_tier = account_value * config.max_position_pct
-        position_value = min(base_position_value, max_position_value_in_tier)
-        
-        # REGIME SCALING: Apply market regime risk scalar
-        position_value = position_value * regime_scalar
+        position_value = min(scaled_position_value, max_position_value_in_tier)
         
         # Calculate shares
         if self.use_fractional:

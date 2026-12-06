@@ -28,6 +28,7 @@ class BacktestEngine:
         config: Optional[AppConfig] = None,
         initial_cash: float = 10000.0,
         commission: float = 0.001,  # 0.1% per trade
+        slippage: float = 0.0005,  # 5 bps per side
         risk_free_rate: float = 0.04,  # 4% annual risk-free rate
         database_manager: Optional[DatabaseManager] = None,
         enable_risk_management: bool = True,
@@ -41,12 +42,14 @@ class BacktestEngine:
             config: Application configuration (for thresholds)
             initial_cash: Initial capital
             commission: Commission rate (0.001 = 0.1%)
+            slippage: Slippage per side (0.0005 = 5 bps)
             risk_free_rate: Annual risk-free rate for Sharpe calculation
             database_manager: Optional database manager for persisting results
         """
         self.config = config
         self.initial_cash = initial_cash
         self.commission = commission
+        self.slippage = slippage
         self.risk_free_rate = risk_free_rate
         self.db_manager = database_manager
         self.enable_risk_management = enable_risk_management
@@ -472,15 +475,17 @@ class BacktestEngine:
                         if position_key not in self._highest_price_tracking:
                             self._highest_price_tracking[position_key] = entry_price
                         
-                        # Update highest price since entry (for trailing stop)
-                        if current_price > self._highest_price_tracking[position_key]:
-                            self._highest_price_tracking[position_key] = current_price
-                            highest_price = current_price
+                        # Update highest price since entry using bar high (not just close)
+                        bar_high = float(getattr(current_bar, "high", current_price) or current_price)
+                        bar_low = float(getattr(current_bar, "low", current_price) or current_price)
+                        if bar_high > self._highest_price_tracking[position_key]:
+                            self._highest_price_tracking[position_key] = bar_high
+                            highest_price = bar_high
                         else:
                             highest_price = self._highest_price_tracking[position_key]
-                        
-                        # Check 1: Fixed stop-loss (absolute loss limit)
-                        if stop_loss_pct and current_price <= entry_price * (1 - stop_loss_pct):
+
+                        # Check 1: Fixed stop-loss against bar low so intraday breaches are caught
+                        if stop_loss_pct and bar_low <= entry_price * (1 - stop_loss_pct):
                             # Stop-loss hit!
                             fill_time = _execution_time(i)
                             if fill_time is not None:
@@ -500,7 +505,7 @@ class BacktestEngine:
                         if trailing_stop_pct and highest_price > entry_price:
                             # Only apply trailing stop if we have gains (price above entry)
                             trailing_stop_price = highest_price * (1 - trailing_stop_pct)
-                            if current_price <= trailing_stop_price:
+                            if bar_low <= trailing_stop_price:
                                 # Trailing stop hit!
                                 fill_time = _execution_time(i)
                                 if fill_time is not None:
@@ -718,15 +723,25 @@ class BacktestEngine:
                 sl_stop = strategy_config.get('stop_loss_pct', self.default_stop_loss_pct) if strategy_config else self.default_stop_loss_pct
                 logger.info(f"Using fixed stop loss: {sl_stop:.2%} (ATR calculation failed)")
         
-        # Run VectorBT backtest with ATR stop loss
+        # Infer bar frequency from index instead of hardcoding '1D'
+        inferred_freq = '1D'
+        if isinstance(price_data.index, pd.DatetimeIndex) and len(price_data.index) >= 3:
+            median_delta = price_data.index.to_series().diff().dropna().median()
+            if pd.notna(median_delta):
+                hours = median_delta.total_seconds() / 3600.0
+                if hours <= 1.5:
+                    inferred_freq = '1h'
+
+        # Run VectorBT backtest with prior-bar ATR stop loss and realistic slippage
         portfolio = vbt.Portfolio.from_signals(
             price_data,
             entries,
             exits,
             init_cash=self.initial_cash,
             fees=self.commission,
-            sl_stop=sl_stop,  # ATR-based stop loss (as percentage)
-            freq='1D'
+            slippage=self.slippage,
+            sl_stop=sl_stop,
+            freq=inferred_freq
         )
         
         # DEBUG: Check trades

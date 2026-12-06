@@ -23,6 +23,8 @@ from utils.exceptions import TradingSystemError
 from utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from core.market_hours import is_market_open, get_market_status_message
 from core.position_manager import PositionManager
+from core.signal_schedule import SignalSchedule
+from core.news_veto import NewsVetoChecker
 from core.orchestrator_integration import (
     initialize_tier_tracker,
     initialize_signal_validator,
@@ -93,6 +95,8 @@ class AsyncTradingSystemOrchestrator:
             cooldown_minutes=1440,  # 24 hour cooldown
             max_orders_per_day=int(os.getenv("MAX_ORDERS_PER_DAY", "10"))
         )
+        self.signal_schedule = SignalSchedule()
+        self.news_veto = NewsVetoChecker(config=config) if getattr(config, "enable_news_veto", False) else None
         
         # Initialize agents
         logger.info("Initializing agents...")
@@ -242,10 +246,14 @@ class AsyncTradingSystemOrchestrator:
             equity = float(account.equity) if hasattr(account, 'equity') else 0.0
             cash = float(account.cash) if hasattr(account, 'cash') else 0.0
             buying_power = float(account.buying_power) if hasattr(account, 'buying_power') else 0.0
-            
+
+            if equity <= 0:
+                logger.error(f"🚫 ACCOUNT EQUITY IS NOT POSITIVE (${equity:,.2f}) - STOPPING TRADING")
+                return False
+
             # Check 1: Equity hasn't dropped more than 20% from initial
             initial_equity = float(os.getenv("INITIAL_ACCOUNT_EQUITY", "100000"))
-            if equity > 0 and initial_equity > 0:
+            if initial_equity > 0:
                 current_drawdown = (initial_equity - equity) / initial_equity
                 
                 if current_drawdown > 0.20:
@@ -405,8 +413,8 @@ class AsyncTradingSystemOrchestrator:
             self._current_iteration_data['validated_signals'] = validated_signals
             await self.event_bus.publish('validated_ready', validated_signals)
         except Exception as e:
-            logger.exception(f"Error in QuantAgent: {e}")
-            await self.event_bus.publish('validated_ready', signals)  # Continue with unvalidated
+            logger.exception(f"Error in QuantAgent: {e}. Refusing to execute unvalidated signals.")
+            await self.event_bus.publish('validated_ready', [])
     
     async def _handle_validated_ready(self, signals: List[TradingSignal]) -> None:
         """Handle validated_ready event - trigger RiskAgent."""
@@ -501,6 +509,8 @@ class AsyncTradingSystemOrchestrator:
         tier_exposures = None
         if self.tier_tracker and account_value:
             try:
+                # Fresh broker snapshot supersedes prior iteration reservations.
+                self.tier_tracker.clear_reservations()
                 tier_exposures = self.tier_tracker.calculate_tier_exposure(current_positions, account_value)
                 self.tier_tracker.log_tier_status(tier_exposures)
             except Exception as e:
@@ -739,6 +749,29 @@ class AsyncTradingSystemOrchestrator:
                         )
                     signal.qty = sell_qty
                 
+                # Optional local-Ollama pre-trade headline risk veto for BUY orders
+                if signal.action == SignalAction.BUY and self.news_veto is not None:
+                    veto_result = await self._async_process(self.news_veto.check, signal.symbol)
+                    if veto_result.veto:
+                        logger.warning(
+                            f"🚫 SKIPPING BUY for {signal.symbol}: News veto ({veto_result.event_type}) - {veto_result.reason}"
+                        )
+                        if self.tier_tracker:
+                            tier_for_release = self.tier_tracker.get_tier_for_symbol(signal.symbol)
+                            if tier_for_release:
+                                self.tier_tracker.release_exposure(
+                                    tier_for_release,
+                                    (signal.qty or 0) * (signal.price or 0),
+                                    signal.symbol,
+                                )
+                        execution_results.append(ExecutionResult(
+                            signal=signal,
+                            executed=False,
+                            execution_time=datetime.now(),
+                            error=f"News veto ({veto_result.event_type}): {veto_result.reason}",
+                        ))
+                        continue
+
                 # CRITICAL FIX 3: Validate position sizing
                 if signal.action == SignalAction.BUY and signal.qty:
                     try:
@@ -872,7 +905,7 @@ class AsyncTradingSystemOrchestrator:
                 signals_generated=len(self._current_iteration_data.get('signals', [])),
                 signals_validated=len(self._current_iteration_data.get('validated_signals', [])),
                 signals_approved=len([s for s in self._current_iteration_data.get('approved_signals', []) if s.approved]),
-                signals_executed=len(execution_results),
+                signals_executed=sum(1 for r in execution_results if r.executed),
                 execution_results=execution_results,
                 errors=[],
                 duration_seconds=0.0
@@ -993,10 +1026,11 @@ class AsyncTradingSystemOrchestrator:
         
         try:
             # Step 1: Fetch market data asynchronously
-            logger.info(f"Fetching market data for {len(symbols)} symbols...")
+            timeframe = getattr(self.config, "signal_timeframe", "1Day")
+            logger.info(f"Fetching {timeframe} market data for {len(symbols)} symbols...")
             market_data = await self.data_agent.process_async(
                 symbols=symbols,
-                timeframe="1Day",
+                timeframe=timeframe,
                 limit=252  # 1 year of trading days (252) to satisfy strategies that need 200+ bars
             )
             
@@ -1007,15 +1041,14 @@ class AsyncTradingSystemOrchestrator:
             logger.info(f"Fetched data for {len(market_data)} symbols")
             self._current_iteration_data['market_data'] = market_data
             
-            # Publish data_ready event to trigger pipeline
-            await self.event_bus.publish('data_ready', market_data)
-            
-            # Wait for pipeline to complete (with timeout)
+            # Wrap the full publish + completion wait inside the timeout so a hung
+            # broker or LLM call cannot stall the loop forever.
+            async def _run_event_chain():
+                await self.event_bus.publish('data_ready', market_data)
+                await self._iteration_complete_event.wait()
+
             try:
-                await asyncio.wait_for(
-                    self._iteration_complete_event.wait(),
-                    timeout=300.0  # 5 minute timeout
-                )
+                await asyncio.wait_for(_run_event_chain(), timeout=300.0)
             except asyncio.TimeoutError:
                 logger.error("Pipeline execution timed out after 5 minutes")
                 return {"error": "Pipeline timeout"}
@@ -1047,6 +1080,12 @@ class AsyncTradingSystemOrchestrator:
             sys.exit(1)
         
         self.running = True
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, lambda: setattr(self, "running", False))
+            except NotImplementedError:
+                pass
         logger.info("Async orchestrator started, entering main loop...")
         
         try:
@@ -1069,10 +1108,9 @@ class AsyncTradingSystemOrchestrator:
                     await asyncio.sleep(300)
                     continue
                 
-                # Check positions for stop-loss triggers (runs every iteration)
-                # This is the "hard brake" to prevent holding losing positions
+                # Watchdog (runs every loop): stops + equity check, off the event loop
                 try:
-                    stop_results = self.position_manager.check_stops()
+                    stop_results = await self._async_process(self.position_manager.check_stops)
                     if stop_results.get("stop_orders_placed", 0) > 0:
                         logger.warning(
                             f"PositionManager exited {stop_results['stop_orders_placed']} position(s): "
@@ -1080,10 +1118,33 @@ class AsyncTradingSystemOrchestrator:
                         )
                 except Exception as e:
                     logger.exception(f"Error in PositionManager.check_stops: {str(e)}")
-                    # Don't stop the main loop if position manager fails
-                
-                self.monitoring_metrics["total_iterations"] += 1
-                await self.run_async_pipeline()
+
+                # Separated cadence: for 1Day bars, run the signal/rebalance pipeline once
+                # per US/Eastern trading session instead of re-rolling every 60 seconds.
+                timeframe = getattr(self.config, "signal_timeframe", "1Day")
+                once_per_day = bool(getattr(self.config, "daily_signal_once_per_session", True))
+                if timeframe == "1Day" and once_per_day and not self.signal_schedule.should_run_daily():
+                    await self.reconcile_positions()
+                    try:
+                        account = await self._async_process(self.execution_agent.get_account)
+                        if account and hasattr(account, "equity"):
+                            self.circuit_breaker.check_equity_drop(float(account.equity))
+                    except Exception as e:
+                        logger.warning(f"Watchdog equity check failed: {e}")
+                    logger.debug(
+                        "Daily signals already evaluated for today's ET session; watchdog-only cycle complete."
+                    )
+                else:
+                    self.monitoring_metrics["total_iterations"] += 1
+                    result = await self.run_async_pipeline()
+                    if (
+                        timeframe == "1Day"
+                        and once_per_day
+                        and isinstance(result, dict)
+                        and "error" not in result
+                        and result.get("status") not in ("emergency_stop", "account_unhealthy", "market_closed", "error")
+                    ):
+                        self.signal_schedule.mark_daily_run()
                 
                 if self.running:
                     await asyncio.sleep(self.config.loop_interval_seconds)

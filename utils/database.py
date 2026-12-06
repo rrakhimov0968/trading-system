@@ -493,22 +493,28 @@ class DatabaseManager:
         
         try:
             with self.session() as session:
-                # Calculate returns if previous snapshot exists
-                prev_snapshot = session.query(EquityCurve).order_by(
-                    EquityCurve.timestamp.desc()
+                snap_ts = timestamp or datetime.utcnow()
+                first_snapshot = session.query(EquityCurve).order_by(
+                    EquityCurve.timestamp.asc()
                 ).first()
-                
+                day_start = datetime(snap_ts.year, snap_ts.month, snap_ts.day)
+                prev_day_snapshot = session.query(EquityCurve).filter(
+                    EquityCurve.timestamp < day_start
+                ).order_by(EquityCurve.timestamp.desc()).first()
+
                 total_return = None
                 daily_return = None
-                
-                if prev_snapshot:
-                    total_return = ((equity - prev_snapshot.equity) / prev_snapshot.equity) * 100 if prev_snapshot.equity > 0 else 0
-                    # Simple daily return (would need proper date comparison in production)
-                    daily_return = total_return
-                
+
+                if first_snapshot and first_snapshot.equity and first_snapshot.equity > 0:
+                    total_return = ((equity - first_snapshot.equity) / first_snapshot.equity) * 100
+
+                daily_base = prev_day_snapshot or first_snapshot
+                if daily_base and daily_base.equity and daily_base.equity > 0:
+                    daily_return = ((equity - daily_base.equity) / daily_base.equity) * 100
+
                 snapshot = EquityCurve(
                     id=snapshot_id,
-                    timestamp=timestamp or datetime.utcnow(),
+                    timestamp=snap_ts,
                     equity=equity,
                     cash=cash,
                     buying_power=buying_power,
@@ -642,60 +648,52 @@ class DatabaseManager:
         """
         try:
             with self.session() as session:
-                # Get all executed BUY orders
-                buy_orders = session.query(TradeHistory).filter(
-                    TradeHistory.action == SignalAction.BUY,
-                    TradeHistory.executed == True
-                ).order_by(TradeHistory.timestamp.desc()).all()
-                
-                # Get all executed SELL orders for tracking closed positions
-                sell_orders = session.query(TradeHistory).filter(
-                    TradeHistory.action == SignalAction.SELL,
-                    TradeHistory.executed == True
-                ).order_by(TradeHistory.timestamp.desc()).all()
-                
-                # Calculate net position per symbol
-                position_map = {}
-                
-                # Add all BUY orders
-                for buy in buy_orders:
-                    if buy.symbol not in position_map:
-                        position_map[buy.symbol] = {
-                            'symbol': buy.symbol,
-                            'strategy_name': buy.strategy_name,
-                            'entry_price': buy.fill_price or buy.price,
-                            'qty': buy.qty or 0,
-                            'stop_loss': buy.stop_loss,
-                            'timestamp': buy.timestamp,
-                            'correlation_id': buy.correlation_id or buy.id
-                        }
-                    else:
-                        # Add to existing position (multiple buys)
-                        existing = position_map[buy.symbol]
-                        total_qty = existing['qty'] + (buy.qty or 0)
-                        # Weighted average entry price
-                        existing_value = existing['entry_price'] * existing['qty']
-                        new_value = (buy.fill_price or buy.price) * (buy.qty or 0)
-                        position_map[buy.symbol]['entry_price'] = (
-                            (existing_value + new_value) / total_qty if total_qty > 0 else existing['entry_price']
-                        )
-                        position_map[buy.symbol]['qty'] = total_qty
-                        # Keep most recent timestamp
-                        if buy.timestamp > existing['timestamp']:
-                            position_map[buy.symbol]['timestamp'] = buy.timestamp
-                
-                # Subtract all SELL orders
-                for sell in sell_orders:
-                    if sell.symbol in position_map:
-                        position_map[sell.symbol]['qty'] -= (sell.qty or 0)
-                        # If qty goes to zero or below, remove the position
-                        if position_map[sell.symbol]['qty'] <= 0:
-                            del position_map[sell.symbol]
-                
-                # Return only positions with positive qty
+                # Walk executed orders chronologically so closed historical lots
+                # reset cleanly and never pollute the cost basis of a new trade.
+                orders = session.query(TradeHistory).filter(
+                    TradeHistory.executed == True,
+                    TradeHistory.action.in_([SignalAction.BUY, SignalAction.SELL])
+                ).order_by(TradeHistory.timestamp.asc(), TradeHistory.created_at.asc()).all()
+
+                position_map: Dict[str, Dict[str, Any]] = {}
+
+                for order in orders:
+                    qty = float(order.qty or 0.0)
+                    if qty <= 0:
+                        continue
+                    price = float(order.fill_price or order.price or 0.0)
+
+                    if order.action == SignalAction.BUY:
+                        if order.symbol not in position_map:
+                            position_map[order.symbol] = {
+                                'symbol': order.symbol,
+                                'strategy_name': order.strategy_name,
+                                'entry_price': price,
+                                'qty': qty,
+                                'stop_loss': order.stop_loss,
+                                'timestamp': order.timestamp,
+                                'correlation_id': order.correlation_id or order.id,
+                            }
+                        else:
+                            existing = position_map[order.symbol]
+                            total_qty = existing['qty'] + qty
+                            existing_value = existing['entry_price'] * existing['qty']
+                            new_value = price * qty
+                            existing['entry_price'] = (
+                                (existing_value + new_value) / total_qty if total_qty > 0 else existing['entry_price']
+                            )
+                            existing['qty'] = total_qty
+                            existing['strategy_name'] = order.strategy_name or existing['strategy_name']
+                            existing['timestamp'] = order.timestamp
+                    elif order.action == SignalAction.SELL:
+                        if order.symbol in position_map:
+                            position_map[order.symbol]['qty'] -= qty
+                            if position_map[order.symbol]['qty'] <= 1e-9:
+                                del position_map[order.symbol]
+
                 open_positions = [
                     pos for pos in position_map.values()
-                    if pos['qty'] > 0
+                    if pos['qty'] > 1e-9
                 ]
                 
                 logger.debug(f"Found {len(open_positions)} open positions with strategy info")

@@ -37,11 +37,13 @@ class TestStrategyAgentInitialization:
             assert agent.groq_client == mock_groq_client
     
     def test_init_fails_without_groq_config(self, mock_config):
-        """Test initialization fails when Groq config is missing."""
+        """Test initialization uses deterministic mode when Groq/Ollama configs are absent."""
         mock_config.groq = None
-        
-        with pytest.raises(AgentError, match="Groq configuration not found"):
-            StrategyAgent(config=mock_config)
+        mock_config.ollama = None
+
+        agent = StrategyAgent(config=mock_config)
+        assert agent.llm_provider == "deterministic"
+        assert agent.groq_client is None
 
 
 @pytest.mark.unit
@@ -182,10 +184,10 @@ class TestStrategySelection:
         
         result = agent._select_strategy_with_llm("AAPL", context)
         
-        # Should return default fallback
-        assert result["strategy_name"] == "MovingAverageCrossover"
+        # Should return deterministic fallback on API failure
+        assert result["strategy_name"] in {"MeanReversion", "MovingAverageCrossover"}
         assert result["action"] == "HOLD"
-        assert result["confidence"] == 0.3
+        assert 0.0 < result["confidence"] <= 1.0
 
 
 @pytest.mark.unit

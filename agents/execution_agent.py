@@ -413,7 +413,7 @@ class ExecutionAgent(BaseAgent):
             side=AlpacaOrderSide.SELL,
             time_in_force=TimeInForce.GTC,
             stop_price=round(float(stop_price), 2),
-            client_order_id=f"prot-stop-{symbol}"[:48],
+            client_order_id=self._new_client_order_id(symbol, "prot-stop"),
         )
         try:
             self._submit_idempotent(order_data)

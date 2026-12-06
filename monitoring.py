@@ -1,305 +1,163 @@
-"""Streamlit monitoring dashboard for AI Trading System."""
-import streamlit as st
+"""Streamlit monitoring dashboard reading real persisted state from SQLite and state/."""
+from datetime import datetime
+from pathlib import Path
+import json
+import os
+import sys
+
 import pandas as pd
 import plotly.express as px
-import plotly.graph_objects as go
-from datetime import datetime, timedelta
-import sys
-import os
+import streamlit as st
 
-# Add parent directory to path to import modules
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config.settings import get_config
-from core.orchestrator import TradingSystemOrchestrator
-from core.async_orchestrator import AsyncTradingSystemOrchestrator
-import asyncio
-import threading
-import time
+from utils.database import DatabaseManager, EquityCurve, IterationLog, TradeHistory, AuditReportLog
+from utils.local_llm import OllamaClient
 
-# Page config
 st.set_page_config(
-    page_title="AI Trading System Monitor",
-    page_icon="📈",
-    layout="wide"
+    page_title="Trading System Monitor",
+    layout="wide",
 )
 
-# Initialize session state
-if "orchestrator" not in st.session_state:
-    st.session_state.orchestrator = None
-if "metrics" not in st.session_state:
-    st.session_state.metrics = {}
-if "running" not in st.session_state:
-    st.session_state.running = False
 
-# Auto-initialize orchestrator for metrics (read-only, doesn't start trading loop)
-if st.session_state.orchestrator is None:
+def _read_json(path: str) -> dict:
+    p = Path(path)
+    if not p.exists():
+        return {}
     try:
-        config = get_config()
-        use_async = os.getenv("USE_ASYNC_ORCHESTRATOR", "true").lower() == "true"
-        
-        if use_async:
-            # Create async orchestrator instance (for metrics only)
-            st.session_state.orchestrator = AsyncTradingSystemOrchestrator(config=config)
-        else:
-            # Create sync orchestrator instance (for metrics only)
-            st.session_state.orchestrator = TradingSystemOrchestrator(config=config)
-        
-        # Note: We don't call start() - this is just for reading metrics
-        # The actual trading system runs separately via main.py
-    except Exception as e:
-        st.warning(f"Could not initialize orchestrator: {str(e)}. Metrics will not be available.")
+        return json.loads(p.read_text())
+    except Exception:
+        return {}
 
-# Title
-st.title("📈 AI Trading System Monitor")
-st.markdown("---")
 
-# Sidebar controls
+st.title("Trading System Monitor")
+st.caption("Reads persisted state from SQLite and `state/` — never spawns a duplicate orchestrator.")
+
+try:
+    config = get_config()
+    db = DatabaseManager(config=config)
+except Exception as exc:
+    st.error(f"Could not load configuration or database: {exc}")
+    st.stop()
+
+risk_state = _read_json(os.getenv("RISK_STATE_PATH", "state/risk_session.json"))
+tracker_state = _read_json(os.getenv("ORDER_TRACKER_STATE_PATH", "state/order_tracker.json"))
+schedule_state = _read_json(os.getenv("SIGNAL_SCHEDULE_STATE_PATH", "state/signal_schedule.json"))
+emergency_active = Path("EMERGENCY_STOP").exists()
+
 with st.sidebar:
-    st.header("System Controls")
-    
-    # Initialize orchestrator if not already initialized
-    if st.session_state.orchestrator is None:
-        if st.button("🚀 Connect to Trading System", width='stretch', type="primary"):
-            try:
-                config = get_config()
-                use_async = os.getenv("USE_ASYNC_ORCHESTRATOR", "true").lower() == "true"
-                
-                if use_async:
-                    st.session_state.orchestrator = AsyncTradingSystemOrchestrator(config=config)
-                    st.success("✅ Connected to Async Orchestrator")
-                else:
-                    st.session_state.orchestrator = TradingSystemOrchestrator(config=config)
-                    st.success("✅ Connected to Sync Orchestrator")
-                
-                st.rerun()
-            except Exception as e:
-                st.error(f"Failed to connect: {str(e)}")
-    
-    if st.session_state.orchestrator and st.button("🔄 Refresh Metrics", width='stretch'):
+    st.header("Controls & Status")
+    if st.button("Refresh"):
         st.rerun()
-    
-    if st.session_state.orchestrator and st.button("🔌 Disconnect", width='stretch'):
-        try:
-            if hasattr(st.session_state.orchestrator, 'stop'):
-                asyncio.run(st.session_state.orchestrator.stop())
-            st.session_state.orchestrator = None
-            st.session_state.metrics = {}
-            st.rerun()
-        except Exception as e:
-            st.warning(f"Error disconnecting: {str(e)}")
-    
-    st.markdown("---")
-    st.header("Circuit Breaker Status")
-    
-    if st.session_state.orchestrator:
-        circuit_metrics = st.session_state.orchestrator.circuit_breaker.get_metrics()
-        
-        # Circuit state indicator
-        state = circuit_metrics.get("state", "unknown")
-        if state == "closed":
-            st.success("✅ Circuit CLOSED - Normal Operation")
-        elif state == "open":
-            st.error("🔴 Circuit OPEN - Trading Stopped")
-        elif state == "half_open":
-            st.warning("🟡 Circuit HALF-OPEN - Testing Recovery")
-        
-        # Circuit breaker details
-        with st.expander("Circuit Breaker Details"):
-            st.metric("Consecutive Failures", circuit_metrics.get("consecutive_failures", 0))
-            st.metric("LLM Failures", circuit_metrics.get("llm_failures", 0))
-            st.metric("Data Quality Failures", circuit_metrics.get("data_quality_failures", 0))
-            
-            if circuit_metrics.get("equity_drop_detected"):
-                st.error("⚠️ Equity Drop Detected")
-            
-            if circuit_metrics.get("opened_at"):
-                st.info(f"Opened at: {circuit_metrics['opened_at']}")
-    
-    st.markdown("---")
-    st.header("Configuration")
-    st.caption("System uses async/event-driven and persistence by default")
 
-# Main metrics row
-col1, col2, col3, col4 = st.columns(4)
+    st.write(f"**Trading Mode:** `{config.trading_mode.value.upper()}`")
+    st.write(f"**Alpaca Paper:** `{config.alpaca.paper}`")
+    st.write(f"**Signal Timeframe:** `{config.signal_timeframe}`")
+    st.write(f"**Daily Once/Session:** `{config.daily_signal_once_per_session}`")
+    st.write(f"**Last Signal Date (ET):** `{schedule_state.get('last_signal_date_et', 'none')}`")
 
-if st.session_state.orchestrator:
-    metrics = st.session_state.orchestrator.get_monitoring_metrics()
-    
-    with col1:
-        st.metric(
-            "Iterations",
-            metrics.get("iteration_count", 0),
-            delta=metrics.get("total_iterations", 0)
-        )
-    
-    with col2:
-        llm_success_rate = metrics.get("llm_success_rate", 0.0)
-        st.metric(
-            "LLM Success Rate",
-            f"{llm_success_rate:.1f}%",
-            delta=f"{metrics.get('llm_success_count', 0)}/{metrics.get('llm_success_count', 0) + metrics.get('llm_failure_count', 0)}"
-        )
-    
-    with col3:
-        total = metrics.get("total_iterations", 0)
-        successful = metrics.get("successful_iterations", 0)
-        success_rate = (successful / total * 100) if total > 0 else 0
-        st.metric(
-            "Iteration Success Rate",
-            f"{success_rate:.1f}%",
-            delta=f"{successful}/{total}"
-        )
-    
-    with col4:
-        circuit_state = metrics.get("circuit_breaker", {}).get("state", "unknown")
-        st.metric(
-            "Circuit State",
-            circuit_state.upper(),
-            delta="OPEN" if circuit_state == "open" else None
-        )
-else:
-    with col1:
-        st.metric("Iterations", 0)
-    with col2:
-        st.metric("LLM Success Rate", "0%")
-    with col3:
-        st.metric("Iteration Success Rate", "0%")
-    with col4:
-        st.metric("Circuit State", "N/A")
-
-st.markdown("---")
-
-# Recent signals
-st.header("📊 Recent Trading Signals")
-if st.session_state.orchestrator:
-    signals = metrics.get("recent_signals", [])
-    if signals:
-        signals_df = pd.DataFrame(signals)
-        
-        # Format timestamp
-        if "timestamp" in signals_df.columns:
-            signals_df["timestamp"] = pd.to_datetime(signals_df["timestamp"])
-            signals_df["time"] = signals_df["timestamp"].dt.strftime("%H:%M:%S")
-        
-        # Display table
-        st.dataframe(
-            signals_df[["time", "symbol", "action", "strategy", "confidence"]].tail(20),
-            width='stretch',
-            hide_index=True
-        )
-        
-        # Signal distribution chart
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            if "action" in signals_df.columns:
-                action_counts = signals_df["action"].value_counts()
-                fig_actions = px.pie(
-                    values=action_counts.values,
-                    names=action_counts.index,
-                    title="Signal Actions Distribution"
-                )
-                st.plotly_chart(fig_actions, width='stretch')
-        
-        with col2:
-            if "strategy" in signals_df.columns:
-                strategy_counts = signals_df["strategy"].value_counts().head(5)
-                fig_strategies = px.bar(
-                    x=strategy_counts.index,
-                    y=strategy_counts.values,
-                    title="Top 5 Strategies Used",
-                    labels={"x": "Strategy", "y": "Count"}
-                )
-                st.plotly_chart(fig_strategies, width='stretch')
+    if emergency_active:
+        st.error("EMERGENCY_STOP file is present — trading halted")
     else:
-        st.info("No signals generated yet. System may be starting up or waiting for data.")
-else:
-    st.info("Orchestrator not initialized. Start the system to see metrics.")
+        st.success("EMERGENCY_STOP not set")
 
-st.markdown("---")
-
-# Equity curve
-st.header("💰 Equity Curve")
-if st.session_state.orchestrator:
-    equity_values = metrics.get("recent_equity_values", [])
-    if equity_values:
-        equity_df = pd.DataFrame(equity_values)
-        if "timestamp" in equity_df.columns:
-            equity_df["timestamp"] = pd.to_datetime(equity_df["timestamp"])
-            
-            fig_equity = px.line(
-                equity_df,
-                x="timestamp",
-                y="equity",
-                title="Account Equity Over Time",
-                labels={"equity": "Equity ($)", "timestamp": "Time"}
-            )
-            fig_equity.update_traces(line_color="#1f77b4")
-            st.plotly_chart(fig_equity, width='stretch')
-            
-            # Equity stats
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                st.metric("Current Equity", f"${equity_df['equity'].iloc[-1]:,.2f}")
-            with col2:
-                st.metric("Max Equity", f"${equity_df['equity'].max():,.2f}")
-            with col3:
-                change = equity_df['equity'].iloc[-1] - equity_df['equity'].iloc[0]
-                st.metric("Total Change", f"${change:,.2f}", delta=f"{(change/equity_df['equity'].iloc[0]*100):.2f}%")
+    st.markdown("---")
+    st.header("Local Ollama")
+    if config.ollama:
+        ollama = OllamaClient(
+            base_url=config.ollama.base_url or "http://localhost:11434",
+            model=config.ollama.model or "qwen2.5:14b",
+        )
+        if ollama.is_available():
+            models = ollama.list_models()
+            st.success(f"Online ({ollama.model})")
+            if models:
+                st.caption("Installed: " + ", ".join(models[:6]))
+        else:
+            st.warning("Ollama daemon not reachable (system runs in deterministic mode)")
     else:
-        st.info("No equity data available yet.")
-else:
-    st.info("Orchestrator not initialized.")
+        st.info("Ollama disabled (`ENABLE_OLLAMA=false`)")
 
-st.markdown("---")
+with db.session() as session:
+    trades = session.query(TradeHistory).order_by(TradeHistory.timestamp.desc()).limit(100).all()
+    equities = session.query(EquityCurve).order_by(EquityCurve.timestamp.asc()).limit(500).all()
+    iterations = session.query(IterationLog).order_by(IterationLog.timestamp.desc()).limit(50).all()
+    reports = session.query(AuditReportLog).order_by(AuditReportLog.timestamp.desc()).limit(10).all()
 
-# LLM Performance
-st.header("🤖 LLM Performance")
-if st.session_state.orchestrator:
-    col1, col2 = st.columns(2)
-    
-    with col1:
-        llm_data = {
-            "Success": metrics.get("llm_success_count", 0),
-            "Failure": metrics.get("llm_failure_count", 0)
+    trade_rows = [
+        {
+            "timestamp": t.timestamp,
+            "symbol": t.symbol,
+            "action": t.action.value if t.action else "",
+            "strategy": t.strategy_name,
+            "qty": t.qty,
+            "price": t.price,
+            "fill_price": t.fill_price,
+            "executed": t.executed,
+            "order_id": t.order_id,
+            "error": t.error or "",
         }
-        fig_llm = px.bar(
-            x=list(llm_data.keys()),
-            y=list(llm_data.values()),
-            title="LLM Calls: Success vs Failure",
-            labels={"x": "Status", "y": "Count"},
-            color=list(llm_data.keys()),
-            color_discrete_map={"Success": "#28a745", "Failure": "#dc3545"}
-        )
-        st.plotly_chart(fig_llm, width='stretch')
-    
-    with col2:
-        st.metric("Total LLM Calls", metrics.get("llm_success_count", 0) + metrics.get("llm_failure_count", 0))
-        st.metric("Success Rate", f"{metrics.get('llm_success_rate', 0):.1f}%")
-        st.metric("Success Count", metrics.get("llm_success_count", 0))
-        st.metric("Failure Count", metrics.get("llm_failure_count", 0))
+        for t in trades
+    ]
+    equity_rows = [
+        {
+            "timestamp": e.timestamp,
+            "equity": e.equity,
+            "cash": e.cash,
+            "buying_power": e.buying_power,
+            "total_return_pct": e.total_return,
+            "daily_return_pct": e.daily_return,
+        }
+        for e in equities
+    ]
+    iteration_rows = [
+        {
+            "iteration": it.iteration_number,
+            "timestamp": it.timestamp,
+            "generated": it.signals_generated,
+            "approved": it.signals_approved,
+            "executed": it.signals_executed,
+            "duration_s": round(it.duration_seconds or 0.0, 2),
+        }
+        for it in iterations
+    ]
+    report_rows = [
+        {"timestamp": r.timestamp, "type": r.report_type, "summary": r.summary}
+        for r in reports
+    ]
 
-# Auto-refresh
-st.markdown("---")
-auto_refresh = st.checkbox("🔄 Auto-refresh (every 5 seconds)", value=False)
+col1, col2, col3, col4 = st.columns(4)
+latest_equity = equity_rows[-1]["equity"] if equity_rows else None
+col1.metric("Latest Equity", f"${latest_equity:,.2f}" if latest_equity is not None else "N/A")
+col2.metric(
+    "Session Start Equity",
+    f"${float(risk_state['start_equity']):,.2f}" if risk_state.get("start_equity") else "N/A",
+)
+daily_orders = sum((tracker_state.get("daily_order_count") or {}).values())
+col3.metric("Orders Today (ET)", str(daily_orders))
+col4.metric("Logged Trades", str(len(trade_rows)))
 
-if auto_refresh:
-    time.sleep(5)
-    st.rerun()
+if equity_rows:
+    st.subheader("Equity Curve")
+    eq_df = pd.DataFrame(equity_rows)
+    fig = px.line(eq_df, x="timestamp", y="equity", title="Account Equity")
+    st.plotly_chart(fig, use_container_width=True)
 
-# Footer
-st.markdown("---")
-st.caption(f"Last updated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-
-# Info about how metrics work
-if st.session_state.orchestrator:
-    st.info("""
-    ℹ️ **Note:** This dashboard creates its own orchestrator instance to read metrics. 
-    The trading system (`python main.py`) runs separately and writes to the database.
-    Metrics shown here reflect the orchestrator instance in this dashboard session.
-    For complete historical data, check the database directly.
-    """)
+st.subheader("Recent Trades")
+if trade_rows:
+    st.dataframe(pd.DataFrame(trade_rows), use_container_width=True)
 else:
-    st.warning("⚠️ Orchestrator not initialized. Metrics will not be available.")
+    st.info("No trades logged yet.")
 
+st.subheader("Recent Iterations")
+if iteration_rows:
+    st.dataframe(pd.DataFrame(iteration_rows), use_container_width=True)
+
+if report_rows:
+    st.subheader("Latest Audit Reports")
+    for rep in report_rows[:3]:
+        with st.expander(f"{rep['type']} — {rep['timestamp']}"):
+            st.write(rep["summary"])
+
+st.caption(f"Last rendered: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
