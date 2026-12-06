@@ -6,6 +6,7 @@ from typing import Dict, List, Tuple, Optional, Any
 from datetime import datetime, timedelta
 import logging
 import warnings
+import os
 
 from config.settings import AppConfig
 from utils.database import DatabaseManager, BacktestResults
@@ -442,6 +443,13 @@ class BacktestEngine:
                 # So if strategy needs 200 bars for MA200, use 200 bars at any timeframe
                 min_bars = max(lookback_period, 50)  # At least 50 bars, or strategy's lookback
                 
+                def _execution_time(bar_index: int):
+                    """The signal bar's close is not a fill. Execute on the next bar."""
+                    nxt = bar_index + 1
+                    if nxt < len(bars):
+                        return bars[nxt].timestamp
+                    return None
+
                 # Process each bar sequentially to simulate live trading
                 for i in range(min_bars, len(bars)):
                     # Get current bar
@@ -474,7 +482,9 @@ class BacktestEngine:
                         # Check 1: Fixed stop-loss (absolute loss limit)
                         if stop_loss_pct and current_price <= entry_price * (1 - stop_loss_pct):
                             # Stop-loss hit!
-                            signal_data.append((current_bar.timestamp, SignalAction.SELL))
+                            fill_time = _execution_time(i)
+                            if fill_time is not None:
+                                signal_data.append((fill_time, SignalAction.SELL))
                             in_position = False
                             loss_pct = (current_price / entry_price - 1) * 100
                             logger.debug(f"  {current_bar.timestamp}: STOP-LOSS at ${current_price:.2f} (entry: ${entry_price:.2f}, loss: {loss_pct:.2f}%)")
@@ -492,7 +502,9 @@ class BacktestEngine:
                             trailing_stop_price = highest_price * (1 - trailing_stop_pct)
                             if current_price <= trailing_stop_price:
                                 # Trailing stop hit!
-                                signal_data.append((current_bar.timestamp, SignalAction.SELL))
+                                fill_time = _execution_time(i)
+                                if fill_time is not None:
+                                    signal_data.append((fill_time, SignalAction.SELL))
                                 in_position = False
                                 gain_pct = (current_price / entry_price - 1) * 100
                                 peak_gain_pct = (highest_price / entry_price - 1) * 100
@@ -508,7 +520,9 @@ class BacktestEngine:
                         # Check 3: Take-profit (lock in large gains)
                         if take_profit_pct and current_price >= entry_price * (1 + take_profit_pct):
                             # Take-profit hit!
-                            signal_data.append((current_bar.timestamp, SignalAction.SELL))
+                            fill_time = _execution_time(i)
+                            if fill_time is not None:
+                                signal_data.append((fill_time, SignalAction.SELL))
                             in_position = False
                             gain_pct = (current_price / entry_price - 1) * 100
                             logger.debug(f"  {current_bar.timestamp}: TAKE-PROFIT at ${current_price:.2f} (entry: ${entry_price:.2f}, gain: {gain_pct:.2f}%)")
@@ -526,7 +540,10 @@ class BacktestEngine:
                         
                         # Handle original strategy signals
                         if signal == SignalAction.BUY and not in_position:
-                            signal_data.append((current_bar.timestamp, SignalAction.BUY))
+                            fill_time = _execution_time(i)
+                            if fill_time is None:
+                                continue
+                            signal_data.append((fill_time, SignalAction.BUY))
                             in_position = True
                             entry_price = current_price
                             entry_timestamp = current_bar.timestamp
@@ -536,7 +553,10 @@ class BacktestEngine:
                             if i < min_bars + 10:
                                 logger.debug(f"  {current_bar.timestamp}: BUY at ${entry_price:.2f} (entering position)")
                         elif signal == SignalAction.SELL and in_position:
-                            signal_data.append((current_bar.timestamp, SignalAction.SELL))
+                            fill_time = _execution_time(i)
+                            if fill_time is None:
+                                continue
+                            signal_data.append((fill_time, SignalAction.SELL))
                             in_position = False
                             gain_pct = (current_price / entry_price - 1) * 100 if entry_price > 0 else 0
                             if i < min_bars + 10:
@@ -612,7 +632,8 @@ class BacktestEngine:
         self,
         price_data: pd.DataFrame,
         entries: pd.DataFrame,
-        exits: pd.DataFrame
+        exits: pd.DataFrame,
+        strategy_config: Optional[Dict[str, Any]] = None
     ) -> vbt.Portfolio:
         """
         Run backtest simulation using VectorBT.
@@ -661,13 +682,50 @@ class BacktestEngine:
                 first_exit = exits[symbol][exits[symbol]].index[0]
                 print(f"{symbol} first exit: {first_exit}")
         
-        # Run VectorBT backtest
+        # Calculate ATR-based stop loss if risk management enabled
+        # ATR stop loss: 1.2-1.5x ATR below entry price
+        sl_stop = None
+        if self.enable_risk_management:
+            atr_multiplier = strategy_config.get('atr_stop_multiplier', 1.2) if strategy_config else 1.2
+            
+            # ATR percent known at the previous bar, one series per symbol.
+            # A single width taken from the last bar would leak the future into early trades.
+            atr_stops = {}
+            for symbol in price_data.columns:
+                try:
+                    # Get OHLC data for ATR calculation
+                    if hasattr(self, 'ohlc_data') and self.ohlc_data:
+                        high = self.ohlc_data.get('high', {}).get(symbol)
+                        low = self.ohlc_data.get('low', {}).get(symbol)
+                        close = price_data[symbol]
+                        
+                        if high is not None and low is not None and close is not None:
+                            from core.strategies.indicators import calculate_atr
+                            atr = calculate_atr(high, low, close, period=14)
+                            atr_pct = ((atr * atr_multiplier) / close).shift(1)
+                            atr_pct = atr_pct.clip(lower=0.005, upper=0.10)
+                            atr_stops[symbol] = atr_pct
+                except Exception as e:
+                    logger.warning(f"Failed to calculate ATR stop for {symbol}: {e}")
+            
+            if atr_stops:
+                sl_stop = pd.DataFrame(atr_stops).reindex(price_data.index)
+                fallback = strategy_config.get('stop_loss_pct', self.default_stop_loss_pct) if strategy_config else self.default_stop_loss_pct
+                sl_stop = sl_stop.fillna(fallback)
+                logger.info("Using prior-bar ATR stop loss series")
+            else:
+                # Fall back to fixed percentage stop from config
+                sl_stop = strategy_config.get('stop_loss_pct', self.default_stop_loss_pct) if strategy_config else self.default_stop_loss_pct
+                logger.info(f"Using fixed stop loss: {sl_stop:.2%} (ATR calculation failed)")
+        
+        # Run VectorBT backtest with ATR stop loss
         portfolio = vbt.Portfolio.from_signals(
             price_data,
             entries,
             exits,
             init_cash=self.initial_cash,
             fees=self.commission,
+            sl_stop=sl_stop,  # ATR-based stop loss (as percentage)
             freq='1D'
         )
         

@@ -27,6 +27,7 @@ data/cache/
 data/raw/
 *.db
 *.sqlite
+state/
 
 # OS
 .DS_Store

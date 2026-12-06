@@ -1,8 +1,19 @@
 """Execution agent for trade execution via Alpaca API."""
+import uuid
 from typing import List, Optional, Dict, Any
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
-from alpaca.trading.enums import OrderSide as AlpacaOrderSide, TimeInForce, TimeInForce as AlpacaTimeInForce
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    MarketOrderRequest,
+    LimitOrderRequest,
+    StopOrderRequest,
+)
+from alpaca.trading.enums import (
+    OrderSide as AlpacaOrderSide,
+    QueryOrderStatus,
+    TimeInForce,
+    TimeInForce as AlpacaTimeInForce,
+)
 from alpaca.common.exceptions import APIError as AlpacaAPIError
 
 from agents.base import BaseAgent
@@ -15,6 +26,18 @@ from models.validation import (
 from utils.exceptions import ExecutionError, APIError, ValidationError
 from utils.retry import retry_with_backoff, RetryConfig
 from utils.rate_limiter import get_rate_limiter
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    """Return a float only when the broker actually sent a number."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, str)):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
 
 
 class ExecutionAgent(BaseAgent):
@@ -37,6 +60,7 @@ class ExecutionAgent(BaseAgent):
         # Fractional shares support flags
         self._fractional_supported = None
         self._fractional_test_done = False
+        self._market_data_client = None
         
         # Initialize rate limiter for API calls
         # Use same limit as DataAgent: 200 requests/minute (shared limit for account)
@@ -102,7 +126,12 @@ class ExecutionAgent(BaseAgent):
             
             # Execute order
             if order_request.get("order_type", "market") == "market":
-                order = self.place_market_order(symbol, qty, side)
+                order = self.place_market_order(
+                    symbol,
+                    qty,
+                    side,
+                    client_order_id=order_request.get("client_order_id"),
+                )
             else:
                 raise ExecutionError(
                     f"Unsupported order type: {order_request['order_type']}",
@@ -110,11 +139,9 @@ class ExecutionAgent(BaseAgent):
                 )
             
             # Get fill price if available (for filled orders)
-            fill_price = None
-            if hasattr(order, 'filled_avg_price') and order.filled_avg_price:
-                fill_price = float(order.filled_avg_price)
-            elif hasattr(order, 'filled_price') and order.filled_price:
-                fill_price = float(order.filled_price)
+            fill_price = _optional_float(getattr(order, "filled_avg_price", None))
+            if fill_price is None:
+                fill_price = _optional_float(getattr(order, "filled_price", None))
             
             result = {
                 "order_id": order.id,
@@ -187,8 +214,9 @@ class ExecutionAgent(BaseAgent):
     def place_market_order(
         self, 
         symbol: str, 
-        qty: int, 
-        side: OrderSide
+        qty: float, 
+        side: OrderSide,
+        client_order_id: Optional[str] = None,
     ) -> Any:
         """
         Place a market order with validation and error handling.
@@ -226,10 +254,11 @@ class ExecutionAgent(BaseAgent):
                 symbol=symbol,
                 qty=qty,
                 side=alpaca_side,
-                time_in_force=TimeInForce.DAY
+                time_in_force=TimeInForce.DAY,
+                client_order_id=client_order_id or self._new_client_order_id(symbol, side.value),
             )
             
-            order = self._submit_order_with_retry(order_data)
+            order = self._submit_idempotent(order_data)
             
             self.log_info(
                 f"Order placed successfully: {order.id}",
@@ -261,12 +290,138 @@ class ExecutionAgent(BaseAgent):
                 details={"symbol": symbol, "quantity": qty, "side": side.value}
             ) from e
     
-    @retry_with_backoff(
-        config=RetryConfig(max_attempts=3, initial_delay=1.0),
-    )
-    def _submit_order_with_retry(self, order_data: MarketOrderRequest) -> Any:
-        """Submit order with retry logic (internal method)."""
-        return self.client.submit_order(order_data)
+    def _new_client_order_id(self, symbol: str, purpose: str) -> str:
+        """Alpaca client order ids are at most 48 characters."""
+        return f"{purpose}-{symbol}-{uuid.uuid4().hex[:12]}"[:48]
+
+    def _order_by_client_id(self, client_order_id: Optional[str]) -> Any:
+        if not client_order_id:
+            return None
+        try:
+            order = self.client.get_order_by_client_id(client_order_id)
+        except Exception:
+            return None
+        order_id = getattr(order, "id", None)
+        if not isinstance(order_id, str) or not order_id:
+            return None
+        return order
+
+    def _ambiguous_submit_error(self, exc: Exception) -> bool:
+        """True when the broker may have accepted the order despite the error."""
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return True
+        status = getattr(exc, "status_code", None)
+        if status is None and getattr(exc, "response", None) is not None:
+            status = getattr(exc.response, "status_code", None)
+        if status is not None:
+            try:
+                code = int(status)
+            except (TypeError, ValueError):
+                code = None
+            if code == 429 or (code is not None and code >= 500):
+                return True
+            if code is not None and 400 <= code < 500:
+                return False
+        text = str(exc).lower()
+        return any(word in text for word in ("timeout", "timed out", "connection", "temporarily"))
+
+    def _submit_idempotent(self, order_data: Any) -> Any:
+        """Submit once. A retry reuses the client order id and never creates a second order."""
+        client_order_id = getattr(order_data, "client_order_id", None)
+        try:
+            return self.client.submit_order(order_data)
+        except Exception as first_error:
+            existing = self._order_by_client_id(client_order_id)
+            if existing is not None:
+                self.log_warning(
+                    f"Submit failed for {client_order_id}, but the broker already has that order"
+                )
+                return existing
+            if not client_order_id or not self._ambiguous_submit_error(first_error):
+                raise
+            self.log_warning(
+                f"Ambiguous submit for {client_order_id}; retrying once with the same client order id"
+            )
+            try:
+                return self.client.submit_order(order_data)
+            except Exception:
+                existing = self._order_by_client_id(client_order_id)
+                if existing is not None:
+                    return existing
+                raise
+
+    def _reference_price(self, symbol: str, side: OrderSide) -> float:
+        """Price a notional order from the data API. Missing quotes refuse the order."""
+        if self._market_data_client is None:
+            from alpaca.data.historical import StockHistoricalDataClient
+            self._market_data_client = StockHistoricalDataClient(
+                api_key=self.config.alpaca.api_key,
+                secret_key=self.config.alpaca.secret_key,
+            )
+        from alpaca.data.requests import StockLatestQuoteRequest
+        quotes = self._market_data_client.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=symbol)
+        )
+        quote = quotes.get(symbol) if isinstance(quotes, dict) else None
+        if quote is None:
+            raise ExecutionError(
+                f"No quote for {symbol}; refusing to price a notional order",
+                correlation_id=self._correlation_id,
+            )
+        raw = quote.ask_price if side == OrderSide.BUY else quote.bid_price
+        price = float(raw or 0)
+        if price <= 0:
+            raise ExecutionError(
+                f"Unusable quote for {symbol}; refusing the order",
+                correlation_id=self._correlation_id,
+            )
+        return price
+
+    def get_open_orders(self, symbol: Optional[str] = None) -> list:
+        """Return working broker orders. Raises if the broker cannot be read."""
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.OPEN,
+            symbols=[symbol] if symbol else None,
+            limit=200,
+        )
+        orders = self.client.get_orders(filter=request)
+        return list(orders or [])
+
+    def has_working_order(self, symbol: str, side: Optional[OrderSide] = None) -> bool:
+        """True when an order is already working. Unknown state is treated as working."""
+        try:
+            orders = self.get_open_orders(symbol)
+        except Exception as e:
+            self.log_warning(f"Could not read open orders for {symbol}: {e}. Assuming one is working.")
+            return True
+        for order in orders:
+            order_side = getattr(order, "side", None)
+            side_value = order_side.value if hasattr(order_side, "value") else str(order_side or "")
+            if side is None or side_value.lower() == side.value.lower():
+                return True
+        return False
+
+    def ensure_protective_stop(self, symbol: str, qty: float, stop_price: float) -> bool:
+        """Rest a GTC stop sell if one is not already working. Does not replace an existing stop."""
+        if qty <= 0 or stop_price <= 0:
+            return False
+        if self.has_working_order(symbol, OrderSide.SELL):
+            return True
+        order_data = StopOrderRequest(
+            symbol=symbol,
+            qty=round(float(qty), 6),
+            side=AlpacaOrderSide.SELL,
+            time_in_force=TimeInForce.GTC,
+            stop_price=round(float(stop_price), 2),
+            client_order_id=f"prot-stop-{symbol}"[:48],
+        )
+        try:
+            self._submit_idempotent(order_data)
+            self.log_info(f"Resting stop for {symbol}: sell {qty} at ${stop_price:.2f}")
+            return True
+        except Exception as e:
+            self.log_warning(f"Could not rest a stop for {symbol}: {e}")
+            return False
     
     def get_positions(self) -> List[Any]:
         """
@@ -310,7 +465,16 @@ class ExecutionAgent(BaseAgent):
         Validate that fractional shares are actually supported.
         
         Config saying "yes" doesn't mean broker allows it!
-        This performs an actual test at startup.
+        This must be a **non-trading** check at startup.
+        
+        IMPORTANT:
+        A prior implementation submitted a small SPY market order in paper mode
+        and then attempted to cancel it. At the market open (9:30 ET), such
+        orders can fill instantly, creating unintended daily SPY positions.
+        
+        We now validate fractional capability without placing any orders by:
+        - Checking account-level flags (when available)
+        - Checking a known fractionable asset's metadata (when available)
         
         Returns:
             True if fractional shares work, False otherwise
@@ -334,54 +498,35 @@ class ExecutionAgent(BaseAgent):
                     self._fractional_supported = False
                     self._fractional_test_done = True
                     return False
-            
-            # Perform actual test order (only in paper mode)
-            if self.config.alpaca.paper:
-                try:
-                    from alpaca.trading.requests import MarketOrderRequest
-                    test_order = self.client.submit_order(
-                        MarketOrderRequest(
-                            symbol='SPY',
-                            notional=10.0,  # $10 test order
-                            side=AlpacaOrderSide.BUY,
-                            time_in_force=TimeInForce.DAY
-                        )
-                    )
-                    
-                    # Cancel immediately
-                    self.client.cancel_order(test_order.id)
-                    
-                    self.log_info("✅ Fractional shares supported and tested successfully")
-                    self._fractional_supported = True
-                    self._fractional_test_done = True
-                    return True
-                    
-                except Exception as order_error:
-                    error_msg = str(order_error).lower()
-                    
-                    # Check for specific fractional-not-supported errors
-                    if 'fractional' in error_msg or 'notional' in error_msg:
+
+            # Asset-level metadata check (non-trading).
+            # Many Alpaca accounts support fractional trading only for fractionable assets.
+            # We use SPY as a safe, known liquid ETF.
+            try:
+                asset = self.client.get_asset("SPY")
+                # alpaca-py Asset typically has `fractionable: bool`
+                if hasattr(asset, "fractionable"):
+                    if not bool(asset.fractionable):
                         self.log_error(
-                            f"🚫 Fractional shares NOT supported: {order_error}"
+                            "🚫 Fractional shares NOT supported: Asset 'SPY' is not fractionable"
                         )
                         self._fractional_supported = False
                         self._fractional_test_done = True
                         return False
-                    else:
-                        # Some other error - assume fractional works
-                        self.log_warning(
-                            f"⚠️  Fractional test inconclusive: {order_error}. "
-                            f"Assuming supported."
-                        )
-                        self._fractional_supported = True
-                        self._fractional_test_done = True
-                        return True
-            else:
-                # Live mode - don't test with real order, check account property
-                self.log_info("✅ Fractional shares assumed supported (live mode)")
-                self._fractional_supported = True
-                self._fractional_test_done = True
-                return True
+                else:
+                    self.log_warning(
+                        "⚠️  Could not confirm asset fractionability (missing 'fractionable' field). "
+                        "Proceeding with best-effort assumption."
+                    )
+            except Exception as e:
+                # If asset lookup fails, don't brick startup in paper mode.
+                # Execution path will still safely fallback to whole shares if notional fails.
+                self.log_warning(f"⚠️  Asset metadata check failed (non-fatal): {e}")
+
+            self.log_info("✅ Fractional shares appear supported (non-trading validation)")
+            self._fractional_supported = True
+            self._fractional_test_done = True
+            return True
         
         except Exception as e:
             self.log_error(f"🚫 Fractional support validation failed: {e}")
@@ -445,8 +590,7 @@ class ExecutionAgent(BaseAgent):
             
         except Exception as e:
             self.log_warning(f"⚠️  Liquidity check failed for {symbol}: {e}")
-            # Default to allowing if check fails
-            return True, f"Check failed: {e}"
+            return False, f"Liquidity check failed: {e}"
     
     def place_order_with_fallback(
         self,
@@ -490,46 +634,40 @@ class ExecutionAgent(BaseAgent):
                     f"⚠️  Fractional not supported, will try whole shares"
                 )
             else:
-                # Get current price for notional calculation
+                # A missing quote refuses the order. Do not invent a price.
                 try:
-                    # Try to get latest quote
-                    quote = self.client.get_latest_quote(symbol)
-                    if quote and hasattr(quote, 'ask_price'):
-                        current_price = float(quote.ask_price)
-                    else:
-                        # Fallback: use order price if available, or estimate
-                        current_price = limit_price if limit_price else qty * 100  # Rough estimate
-                        self.log_warning(f"⚠️  Using estimated price for {symbol}")
+                    current_price = self._reference_price(symbol, side)
                 except Exception as e:
-                    self.log_warning(f"⚠️  Failed to get price for {symbol}: {e}")
-                    current_price = limit_price if limit_price else 100.0
-                
-                notional = qty * current_price
-                
+                    self.log_error(f"Refusing fractional order for {symbol}: {e}")
+                    return None
+
+                notional = round(qty * current_price, 2)
+                if notional <= 0:
+                    self.log_error(f"Refusing fractional order for {symbol}: notional {notional}")
+                    return None
+
                 liquidity_ok, reason = self.check_symbol_liquidity(
                     symbol, notional
                 )
-                
+
                 if not liquidity_ok:
                     self.log_warning(
                         f"⚠️  Skipping fractional due to liquidity: {reason}"
                     )
                 else:
-                    # Try fractional order
                     try:
-                        from alpaca.trading.requests import MarketOrderRequest, LimitOrderRequest
-                        from alpaca.trading.enums import TimeInForce as AlpacaTimeInForce
-                        
                         alpaca_side = AlpacaOrderSide.BUY if side == OrderSide.BUY else AlpacaOrderSide.SELL
                         tif_map = {'day': AlpacaTimeInForce.DAY, 'gtc': AlpacaTimeInForce.GTC}
                         tif = tif_map.get(time_in_force.lower(), AlpacaTimeInForce.DAY)
-                        
+                        client_order_id = self._new_client_order_id(symbol, "notional")
+
                         if order_type == 'market':
                             order_data = MarketOrderRequest(
                                 symbol=symbol,
                                 notional=notional,
                                 side=alpaca_side,
-                                time_in_force=tif
+                                time_in_force=tif,
+                                client_order_id=client_order_id,
                             )
                         else:
                             order_data = LimitOrderRequest(
@@ -537,21 +675,29 @@ class ExecutionAgent(BaseAgent):
                                 notional=notional,
                                 side=alpaca_side,
                                 limit_price=limit_price or current_price,
-                                time_in_force=tif
+                                time_in_force=tif,
+                                client_order_id=client_order_id,
                             )
-                        
-                        order = self.client.submit_order(order_data)
-                        
+
+                        order = self._submit_idempotent(order_data)
                         self.log_info(
                             f"✅ Fractional order placed: {symbol} "
                             f"${notional:.2f} ({qty:.4f} shares)"
                         )
                         return order
-                        
+
                     except Exception as e:
-                        error_msg = str(e).lower()
+                        existing = self._order_by_client_id(client_order_id)
+                        if existing is not None:
+                            return existing
+                        if self._ambiguous_submit_error(e):
+                            self.log_error(
+                                f"Notional submit for {symbol} had an unknown outcome. "
+                                f"Not sending a second order. {e}"
+                            )
+                            return None
                         self.log_warning(
-                            f"⚠️  Fractional order failed: {e}. "
+                            f"⚠️  Fractional order rejected for {symbol}: {e}. "
                             f"Attempting whole share fallback..."
                         )
         

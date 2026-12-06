@@ -135,7 +135,12 @@ class PositionManager:
                     symbol = alpaca_pos.symbol
                     entry_price = float(alpaca_pos.avg_entry_price)
                     current_price = float(alpaca_pos.current_price)
-                    quantity = int(float(alpaca_pos.qty))
+                    quantity = float(alpaca_pos.qty)
+                    if quantity <= 0:
+                        logger.warning(
+                            f"Skipping {symbol}: qty {quantity} is not a long position this manager can exit"
+                        )
+                        continue
                     
                     # Get strategy context from database
                     strategy_info = strategy_map.get(symbol, {})
@@ -190,8 +195,17 @@ class PositionManager:
                         results["errors"].append(f"{symbol}: Could not calculate stop price")
                         continue
                     
+                    # Rest a broker stop while the position is still above it.
+                    if current_price > stop_price:
+                        self.execution_agent.ensure_protective_stop(symbol, quantity, stop_price)
+
                     # Check if hard stop-loss triggered
                     if current_price <= stop_price:
+                        if self.execution_agent.has_working_order(symbol, OrderSide.SELL):
+                            logger.info(
+                                f"Stop already working for {symbol}; not sending another sell"
+                            )
+                            continue
                         logger.warning(
                             f"🛑 HARD STOP LOSS TRIGGERED for {symbol} ({strategy_name}): "
                             f"Current ${current_price:.2f} <= Stop ${stop_price:.2f} "
@@ -263,11 +277,12 @@ class PositionManager:
         """
         try:
             # Fetch market data for strategy-specific calculations
-            market_data = self.data_agent.fetch_data(
-                symbol=symbol,
+            market_map = self.data_agent.process(
+                [symbol],
                 timeframe="1Day",
-                limit=self.min_bars_for_atr + 10
+                limit=max(220, self.min_bars_for_atr + 10),
             )
+            market_data = market_map.get(symbol) if isinstance(market_map, dict) else None
             
             if not market_data or not market_data.bars or len(market_data.bars) < 30:
                 logger.warning(f"Insufficient data for strategy exit check for {symbol}")
@@ -303,13 +318,9 @@ class PositionManager:
                         if entry_low and recent_low < entry_low * 0.98:  # 2% below entry low
                             return {"reason": f"New low ${recent_low:.2f} - Mean reversion failing"}
             
-            # Breakout: Exit if price falls back into Donchian channel
-            elif strategy_name_normalized in ["Breakout", "VolatilityBreakout", "ConsolidationBreakout"]:
-                if len(df) >= 20:
-                    upper_channel = df['high'].rolling(window=20).max()
-                    lower_channel = df['low'].rolling(window=20).min()
-                    if current_price < upper_channel.iloc[-1] and current_price > lower_channel.iloc[-1]:
-                        return {"reason": f"Price ${current_price:.2f} back in range - Breakout failed"}
+            # Breakout failure needs the channel level from the entry bar.
+            # Price sitting inside today's channel is the normal case, so it is
+            # not an exit. The hard stop still protects the position.
             
             # Add more strategy-specific exits as needed
             
@@ -444,11 +455,16 @@ class PositionManager:
             )
             
             # Create order request
+            if self.execution_agent.has_working_order(symbol, OrderSide.SELL):
+                logger.info(f"Exit already working for {symbol}; not sending another sell")
+                return True
+
             order_request = {
                 "symbol": symbol,
                 "quantity": quantity,
                 "side": OrderSide.SELL.value,
-                "order_type": "market"
+                "order_type": "market",
+                "client_order_id": f"mkt-exit-{symbol}-{datetime.now().strftime('%Y%m%d')}"[:48],
             }
             
             # Execute via ExecutionAgent

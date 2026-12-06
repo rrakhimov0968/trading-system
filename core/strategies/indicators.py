@@ -42,8 +42,8 @@ def calculate_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int
     low_close = np.abs(low - close.shift())
     
     ranges = pd.concat([high_low, high_close, low_close], axis=1)
-    true_range = np.max(ranges, axis=1)
-    
+    true_range = ranges.max(axis=1)
+
     atr = true_range.rolling(period).mean()
     return atr
 
@@ -89,8 +89,9 @@ def calculate_donchian_channels(
     Returns:
         Tuple of (upper_channel, lower_channel)
     """
-    upper = high.rolling(window=period).max()
-    lower = low.rolling(window=period).min()
+    # Shift by one bar so the current high cannot "break" a channel that includes itself.
+    upper = high.rolling(window=period).max().shift(1)
+    lower = low.rolling(window=period).min().shift(1)
     
     return upper, lower
 
