@@ -24,11 +24,11 @@ def validate_symbol(symbol: str) -> str:
     
     symbol = symbol.strip().upper()
     
-    # Basic validation: alphanumeric and common special chars, 1-5 chars
-    if not re.match(r'^[A-Z]{1,5}$', symbol):
+    # 1-5 letters, or a single class-share dot (BRK.B). Hyphens are not symbols.
+    if not re.match(r'^[A-Z]{1,5}$', symbol) and not re.match(r'^[A-Z]{1,4}\.[A-Z]$', symbol):
         raise ValidationError(
             f"Invalid symbol format: {symbol}. "
-            "Symbols must be 1-5 uppercase letters"
+            "Symbols must be 1-5 uppercase letters, or a class share such as BRK.B"
         )
     
     return symbol

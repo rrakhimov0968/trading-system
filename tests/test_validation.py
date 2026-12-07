@@ -19,6 +19,7 @@ class TestSymbolValidation:
         assert validate_symbol("AAPL") == "AAPL"
         assert validate_symbol("GOOGL") == "GOOGL"
         assert validate_symbol("  aapl  ") == "AAPL"  # Normalization
+        assert validate_symbol("brk.b") == "BRK.B"
     
     def test_empty_symbol(self):
         """Test that empty symbols are rejected."""

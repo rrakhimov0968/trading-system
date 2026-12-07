@@ -30,7 +30,7 @@ from core.orchestrator_integration import (
     initialize_tier_tracker,
     initialize_signal_validator,
     initialize_tiered_sizer,
-    load_focus_symbols,
+    symbols_for_session,
     load_symbol_tier_mapping
 )
 from agents.market_regime_agent import MarketRegimeAgent
@@ -803,7 +803,7 @@ class AsyncTradingSystemOrchestrator:
 
     async def _run_pipeline_iteration(self, symbols: Optional[List[str]]) -> Dict[str, Any]:
         if symbols is None:
-            symbols = load_focus_symbols(self.config)
+            symbols = symbols_for_session(self.config)
         symbols = symbols or self.config.symbols
         self.iteration += 1
         iteration_start = datetime.now()
@@ -889,7 +889,11 @@ class AsyncTradingSystemOrchestrator:
         logger.info("=" * 60)
         logger.info("Async Trading System Orchestrator Starting")
         logger.info(f"Mode: {self.config.trading_mode.value}")
-        logger.info(f"Symbols: {', '.join(self.config.symbols)}")
+        logger.info(
+            "Universe: %s (%s symbols)"
+            % (getattr(self.config, "trading_universe", "symbols"), len(self.config.symbols or []))
+        )
+        logger.info(f"Symbols: {', '.join(self.config.symbols or [])}")
         logger.info(f"Loop interval: {self.config.loop_interval_seconds} seconds")
         logger.info("=" * 60)
         

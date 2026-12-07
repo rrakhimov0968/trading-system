@@ -64,10 +64,22 @@ OPENAI_MODEL=gpt-4  # Optional
 
 ### 3. Optional Configuration
 
-#### Symbols to Trade
+#### Symbols to trade
+
+`TRADING_UNIVERSE` selects the book. The default is `sp100`: at startup the live loop loads the current S&P 100 constituents from Wikipedia and, if that fetch fails, uses the maintained list in `data/sp100_constituents.txt`. That list replaces `AAPL,MSFT,GOOGL`. `SYMBOLS` is ignored while `TRADING_UNIVERSE=sp100`. Daily bars come from Alpaca in chunks that stay under the 10,000-bar response cap. Yahoo is used only when `ALPACA_API_KEY` is absent.
+
 ```bash
-SYMBOLS=AAPL,MSFT,GOOGL  # Comma-separated list
+TRADING_UNIVERSE=sp100
 ```
+
+Set `TRADING_UNIVERSE=symbols` to trade an explicit list. With that setting and no `SYMBOLS`, the book is the three-name default.
+
+```bash
+TRADING_UNIVERSE=symbols
+SYMBOLS=AAPL,MSFT,GOOGL  # used only when TRADING_UNIVERSE=symbols
+```
+
+Leave `USE_SCANNER` unset or `false`. The S&P 100 book does not add `BASELINE_SYMBOLS`.
 
 #### Trading Mode
 ```bash
@@ -79,18 +91,9 @@ TRADING_MODE=paper  # or "live" (be careful!)
 LOG_LEVEL=INFO  # DEBUG, INFO, WARNING, ERROR
 ```
 
-#### Data Provider
-```bash
-# Use Alpaca for data (requires Alpaca API keys)
-DATA_PROVIDER=alpaca
+#### Data provider
 
-# OR use Yahoo Finance (free, no API key needed)
-DATA_PROVIDER=yahoo
-
-# OR use Polygon (requires POLYGON_API_KEY)
-DATA_PROVIDER=polygon
-POLYGON_API_KEY=your_polygon_key
-```
+Alpaca market data is used when `ALPACA_API_KEY` is set. Yahoo Finance is used only when that key is absent. `DATA_PROVIDER` is not read, and Polygon is not a supported provider.
 
 ## 📝 Example .env File
 
@@ -98,7 +101,8 @@ POLYGON_API_KEY=your_polygon_key
 # Trading Configuration
 TRADING_MODE=paper
 LOG_LEVEL=INFO
-SYMBOLS=AAPL,MSFT,GOOGL,SPY,QQQ
+# Default book is the S&P 100. Set TRADING_UNIVERSE=symbols to use SYMBOLS instead.
+TRADING_UNIVERSE=sp100
 
 # Alpaca (Required)
 ALPACA_API_KEY=PKXXXXXXXXXXXXXXXXXXXXXXXX
@@ -113,8 +117,8 @@ GROQ_MODEL=mixtral-8x7b-32768
 ANTHROPIC_API_KEY=sk-ant-XXXXXXXXXXXXXXXXXXXXXXXX
 ANTHROPIC_MODEL=claude-3-5-sonnet-20241022
 
-# Data Provider
-DATA_PROVIDER=alpaca  # or yahoo for free data
+# Alpaca data is selected because ALPACA_API_KEY is set above.
+# Yahoo is used only when that key is absent.
 
 # Optional: OpenAI (if using for RiskAgent advisor)
 # OPENAI_API_KEY=sk-XXXXXXXXXXXXXXXXXXXXXXXX
