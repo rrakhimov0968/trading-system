@@ -1,4 +1,6 @@
 """Tests for ExecutionAgent."""
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import Mock, patch
 from alpaca.common.exceptions import APIError as AlpacaAPIError
@@ -117,6 +119,31 @@ class TestExecutionAgentOrders:
         sample_order_request["order_type"] = "limit"
         with pytest.raises(ExecutionError, match="Unsupported order type"):
             execution_agent.process(sample_order_request)
+
+    def test_stuck_protective_stop_does_not_submit_a_market_sell(
+        self, execution_agent, mock_alpaca_client, monkeypatch
+    ):
+        """A stop that stays open keeps the shares and is not joined by a market sell."""
+        ticks = {"n": 0.0}
+
+        def monotonic():
+            ticks["n"] += 10.0
+            return ticks["n"]
+
+        monkeypatch.setattr("agents.execution_agent.time.monotonic", monotonic)
+        monkeypatch.setattr("agents.execution_agent.time.sleep", lambda *_a, **_k: None)
+        stop = SimpleNamespace(id="stop-1", side="sell", type="stop", symbol="AAPL", stop_price=95)
+        mock_alpaca_client.get_orders.return_value = [stop]
+        mock_alpaca_client.get_clock.return_value.is_open = True
+
+        with pytest.raises(ExecutionError, match="Cannot establish sellable quantity"):
+            execution_agent.submit_guarded_exit("AAPL", 10)
+        with pytest.raises(ExecutionError, match="Cannot establish sellable quantity"):
+            execution_agent.submit_guarded_exit("AAPL", 10)
+
+        mock_alpaca_client.submit_order.assert_not_called()
+        mock_alpaca_client.cancel_order_by_id.assert_called_with("stop-1")
+        assert execution_agent.get_open_orders("AAPL") == [stop]
 
 
 @pytest.mark.unit

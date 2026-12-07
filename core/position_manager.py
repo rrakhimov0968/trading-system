@@ -104,7 +104,7 @@ class PositionManager:
             Dictionary with check results:
             {
                 "positions_checked": int,
-                "stop_orders_placed": int,
+                "stop_orders_placed": int,  # sells that filled, not mere acknowledgments
                 "symbols_exited": List[str],
                 "errors": List[str]
             }
@@ -174,13 +174,10 @@ class PositionManager:
                         )
                         
                         exit_success = self._execute_stop_loss(symbol, quantity, current_price, reason=reason)
-                        
-                        if exit_success:
-                            results["stop_orders_placed"] += 1
-                            results["symbols_exited"].append(symbol)
-                            logger.info(f"✅ Strategy exit order placed for {symbol}")
-                        else:
-                            results["errors"].append(f"{symbol}: Failed to execute strategy exit order")
+                        self._note_exit_result(
+                            results, symbol, exit_success,
+                            f"{symbol}: Failed to execute strategy exit order",
+                        )
                         continue
                     
                     # Calculate stop-loss price (hard safety stop)
@@ -212,18 +209,15 @@ class PositionManager:
                             f"(Entry: ${entry_price:.2f}, Loss: {((current_price - entry_price) / entry_price * 100):.2f}%)"
                         )
                         
-                        # Execute stop-loss order
+                        # Execute stop-loss order. A submitted sell is not an exit.
                         exit_success = self._execute_stop_loss(
                             symbol, quantity, current_price,
                             reason=f"Hard stop loss ({strategy_name})"
                         )
-                        
-                        if exit_success:
-                            results["stop_orders_placed"] += 1
-                            results["symbols_exited"].append(symbol)
-                            logger.info(f"✅ Stop-loss order placed for {symbol}")
-                        else:
-                            results["errors"].append(f"{symbol}: Failed to execute stop-loss order")
+                        self._note_exit_result(
+                            results, symbol, exit_success,
+                            f"{symbol}: Failed to execute stop-loss order",
+                        )
                     else:
                         # Position is still safe
                         distance_to_stop = ((current_price - stop_price) / current_price) * 100
@@ -435,6 +429,50 @@ class PositionManager:
             return None
         return market_map.get(symbol)
 
+    def _note_exit_result(
+        self,
+        results: Dict[str, Any],
+        symbol: str,
+        exit_success: Optional[bool],
+        failure: str,
+    ) -> None:
+        """Record a fill as an exit. An unfilled sell stays under the watchdog."""
+        if exit_success:
+            results["stop_orders_placed"] += 1
+            results["symbols_exited"].append(symbol)
+            logger.info(f"✅ Exit filled for {symbol}")
+        elif exit_success is False:
+            results["errors"].append(failure)
+        else:
+            logger.info(
+                "Position %s stays under the watchdog until the sell fill is reconciled",
+                symbol,
+            )
+
+    @staticmethod
+    def _submission_filled(result: Dict[str, Any]) -> bool:
+        """True only when the broker result is a fill, never for new or accepted."""
+        status = str(result.get("status") or "").lower()
+        if status != "filled":
+            return False
+        try:
+            filled_qty = float(result.get("filled_qty") or 0)
+            fill_price = float(result.get("fill_price") or 0)
+        except (TypeError, ValueError):
+            return False
+        return filled_qty > 0 and fill_price > 0
+
+    @staticmethod
+    def _recordable_exit(result: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep a new or accepted sell unexecuted until reconcile_order_fills sees a fill."""
+        status = str(result.get("status") or "").lower()
+        if status not in {"new", "accepted"}:
+            return result
+        recorded = dict(result)
+        recorded["filled_qty"] = 0
+        recorded["fill_price"] = None
+        return recorded
+
     def _record_exit(self, symbol: str, quantity: float, price: float, reason: str, result: Dict[str, Any]) -> None:
         if not self.db_manager or not result.get("order_id"):
             return
@@ -450,41 +488,75 @@ class PositionManager:
         except Exception:
             logger.exception("Could not record submitted exit for %s", symbol)
 
-    def _execute_stop_loss(self, symbol: str, quantity: int, current_price: float, reason: str = "Stop loss") -> bool:
+    def _execute_stop_loss(
+        self, symbol: str, quantity: int, current_price: float, reason: str = "Stop loss"
+    ) -> Optional[bool]:
         """
-        Execute a stop-loss order (SELL market order).
-        
+        Submit a stop-loss or strategy exit (SELL market order).
+
+        A submitted order whose status is ``new`` or ``accepted`` is not an exit.
+        The position stays under the watchdog until ``reconcile_order_fills``
+        records a fill. When the protective stop will not cancel, this sends
+        no market sell and leaves those shares protected.
+
         Args:
             symbol: Stock symbol
             quantity: Number of shares to sell
             current_price: Current market price (for logging)
             reason: Reason for exit (e.g., "Hard stop loss", "Strategy exit condition")
-            
+
         Returns:
-            True if order was successfully placed, False otherwise
+            True when the broker result is a fill.
+            None when the sell is only submitted, already working, or unnecessary.
+            False when the exit failed, including a stop that will not cancel.
         """
         try:
             logger.info(
                 f"Executing {reason} SELL order: {symbol} x {quantity} shares @ market price"
             )
-            
+
             result = self.execution_agent.submit_guarded_exit(symbol, quantity)
             if not result:
-                logger.info("No new exit required for %s", symbol)
-                return False
-
-            if result and result.get("order_id"):
                 logger.info(
-                    f"✅ {reason} order executed: {symbol} x {quantity} shares, "
-                    f"Order ID: {result.get('order_id')}"
+                    "No new exit for %s; position stays under the watchdog", symbol
                 )
-                self._record_exit(symbol, quantity, current_price, reason, result)
-                return result.get("status") not in {"rejected", "canceled", "expired"}
-            else:
+                return None
+
+            if not result.get("order_id"):
                 logger.error(f"❌ {reason} order failed for {symbol}: No order ID returned")
                 return False
-                
+
+            self._record_exit(
+                symbol, quantity, current_price, reason, self._recordable_exit(result)
+            )
+            if self._submission_filled(result):
+                logger.info(
+                    f"✅ {reason} filled: {symbol} x {quantity} shares, "
+                    f"Order ID: {result.get('order_id')}"
+                )
+                return True
+
+            status = str(result.get("status") or "").lower()
+            if status in {"rejected", "canceled", "expired"}:
+                logger.error(f"❌ {reason} order for {symbol} was {status}")
+                return False
+
+            logger.info(
+                "%s sell for %s is %s, not a fill. Leaving the position under the "
+                "watchdog until reconcile_order_fills records a fill.",
+                reason,
+                symbol,
+                status or "unfilled",
+            )
+            return None
+
         except ExecutionError as e:
+            if "Unresolved exit intent" in str(e):
+                logger.info(
+                    "Exit for %s is already working; not sending a second sell", symbol
+                )
+                return None
+            # A stop that will not cancel raises before any market sell is sent.
             logger.error(f"Execution error placing stop-loss order for {symbol}: {str(e)}")
             return False
         except Exception as e:
