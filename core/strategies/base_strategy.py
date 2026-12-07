@@ -3,6 +3,8 @@ from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
 import logging
 
+import pandas as pd
+
 from models.market_data import MarketData
 from models.signal import SignalAction
 
@@ -58,7 +60,7 @@ class BaseStrategy(ABC):
                 f"got {len(market_data.bars) if market_data.bars else 0}"
             )
     
-    def _get_dataframe(self, market_data: MarketData) -> 'pd.DataFrame':
+    def _get_dataframe(self, market_data: MarketData) -> pd.DataFrame:
         """
         Get or create DataFrame from MarketData.
         
@@ -68,8 +70,6 @@ class BaseStrategy(ABC):
         Returns:
             DataFrame with OHLCV data indexed by timestamp
         """
-        import pandas as pd
-        
         df = market_data.to_dataframe()
         if df.empty:
             raise ValueError("Market data DataFrame is empty")

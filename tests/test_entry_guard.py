@@ -142,6 +142,11 @@ async def test_orchestrator_entry_keeps_acknowledgment_unfilled(
     execution_agent.get_open_orders = Mock(return_value=[])
     execution_agent.client.get_clock.return_value.is_open = True
 
+    order = execution_agent.client.submit_order.return_value
+    order.status = "new"
+    order.filled_qty = "0"
+    order.filled_avg_price = None
+
     mock_config.symbols = ["AAPL"]
     system = scheduler(config=mock_config)
     sample_trading_signal.qty = 1
@@ -163,8 +168,193 @@ async def test_orchestrator_entry_keeps_acknowledgment_unfilled(
     assert summary.signals_executed == 0
     assert len(outcomes) == 1
     assert outcomes[0].order_id == "test_order_123"
+    assert outcomes[0].filled_qty == 0
     assert not outcomes[0].executed
     execution_agent.client.submit_order.assert_called_once()
+    # The acknowledgment must not start the cooldown or spend the daily cap.
+    assert sum(system.order_tracker.daily_order_count.values()) == 0
+    assert sample_trading_signal.symbol not in system.order_tracker.last_order_time
+    assert system.order_tracker.can_place_order(sample_trading_signal.symbol) == (True, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [True, False])
+async def test_orchestrator_records_a_filled_buy(
+    async_mode, monkeypatch, execution_agent, mock_config, sample_trading_signal, tmp_path
+):
+    """A fill with quantity and price consumes one daily slot and the cooldown."""
+    from unittest.mock import AsyncMock
+    from core import async_orchestrator, orchestrator
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAX_ORDERS_PER_DAY", "1")
+    module = async_orchestrator if async_mode else orchestrator
+    scheduler = module.AsyncTradingSystemOrchestrator if async_mode else module.TradingSystemOrchestrator
+    monkeypatch.setattr(module, "is_market_open", lambda: True)
+    monkeypatch.setattr("agents.execution_agent.is_market_open", lambda: True)
+    monkeypatch.setattr(module, "ExecutionAgent", lambda config: execution_agent)
+    monkeypatch.setattr(execution_agent, "_reference_price", lambda *args, **kwargs: 100)
+    execution_agent.get_account = Mock(return_value=SimpleNamespace(
+        id="paper-account", cash=1000, equity=1000, last_equity=1000, buying_power=1000,
+    ))
+    execution_agent.get_positions = Mock(return_value=[])
+    execution_agent.get_open_orders = Mock(return_value=[])
+    execution_agent.client.get_clock.return_value.is_open = True
+    order = execution_agent.client.submit_order.return_value
+    order.status = "filled"
+    order.filled_qty = "1"
+    order.filled_avg_price = "100.50"
+
+    mock_config.symbols = ["AAPL"]
+    system = scheduler(config=mock_config)
+    sample_trading_signal.symbol = "AAPL"
+    sample_trading_signal.qty = 1
+    sample_trading_signal.stop_loss = 95
+    sample_trading_signal.approved = True
+    data = {"AAPL": SimpleNamespace(bars=[])}
+    system.data_agent.process = Mock(return_value=data)
+    system.data_agent.process_async = AsyncMock(return_value=data)
+    system.strategy_agent.process = Mock(return_value=[sample_trading_signal])
+    system.quant_agent.process = Mock(return_value=[sample_trading_signal])
+    system.risk_agent.process = Mock(return_value=[sample_trading_signal])
+    system.audit_agent.process = Mock(return_value=SimpleNamespace(summary="Offline test"))
+
+    if async_mode:
+        await system.run_async_pipeline(["AAPL"])
+    else:
+        system._run_iteration()
+
+    summary, outcomes = system.audit_agent.process.call_args.args
+    assert summary.signals_executed == 1
+    assert outcomes[0].executed
+    assert outcomes[0].filled_qty == 1
+    assert outcomes[0].fill_price == 100.50
+    assert sum(system.order_tracker.daily_order_count.values()) == 1
+    allowed, reason = system.order_tracker.can_place_order("MSFT")
+    assert allowed is False and "Daily order limit" in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [True, False])
+@pytest.mark.parametrize("status", ["rejected", "expired"])
+async def test_orchestrator_ignores_terminal_unfilled_limits(
+    async_mode, status, monkeypatch, execution_agent, mock_config, sample_trading_signal, tmp_path
+):
+    """A rejected or expired limit does not start the cooldown or spend the daily cap."""
+    from unittest.mock import AsyncMock
+    from core import async_orchestrator, orchestrator
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAX_ORDERS_PER_DAY", "1")
+    module = async_orchestrator if async_mode else orchestrator
+    scheduler = module.AsyncTradingSystemOrchestrator if async_mode else module.TradingSystemOrchestrator
+    monkeypatch.setattr(module, "is_market_open", lambda: True)
+    monkeypatch.setattr("agents.execution_agent.is_market_open", lambda: True)
+    monkeypatch.setattr(module, "ExecutionAgent", lambda config: execution_agent)
+    monkeypatch.setattr(execution_agent, "_reference_price", lambda *args, **kwargs: 100)
+    execution_agent.get_account = Mock(return_value=SimpleNamespace(
+        id="paper-account", cash=1000, equity=1000, last_equity=1000, buying_power=1000,
+    ))
+    execution_agent.get_positions = Mock(return_value=[])
+    execution_agent.get_open_orders = Mock(return_value=[])
+    execution_agent.client.get_clock.return_value.is_open = True
+    order = execution_agent.client.submit_order.return_value
+    order.status = status
+    order.filled_qty = "0"
+    order.filled_avg_price = None
+
+    mock_config.symbols = ["AAPL"]
+    system = scheduler(config=mock_config)
+    sample_trading_signal.qty = 1
+    sample_trading_signal.stop_loss = 95
+    sample_trading_signal.approved = True
+    data = {"AAPL": SimpleNamespace(bars=[])}
+    system.data_agent.process = Mock(return_value=data)
+    system.data_agent.process_async = AsyncMock(return_value=data)
+    system.strategy_agent.process = Mock(return_value=[sample_trading_signal])
+    system.quant_agent.process = Mock(return_value=[sample_trading_signal])
+    system.risk_agent.process = Mock(return_value=[sample_trading_signal])
+    system.audit_agent.process = Mock(return_value=SimpleNamespace(summary="Offline test"))
+
+    if async_mode:
+        await system.run_async_pipeline(["AAPL"])
+    else:
+        system._run_iteration()
+
+    _, outcomes = system.audit_agent.process.call_args.args
+    assert not outcomes[0].executed
+    assert outcomes[0].error
+    assert sum(system.order_tracker.daily_order_count.values()) == 0
+    assert system.order_tracker.can_place_order(sample_trading_signal.symbol) == (True, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [True, False])
+async def test_working_buy_still_blocks_a_second_entry(
+    async_mode, monkeypatch, execution_agent, mock_config, sample_trading_signal, tmp_path
+):
+    """An open day limit blocks a duplicate through the entry guard, not the daily cap."""
+    from copy import copy
+    from unittest.mock import AsyncMock
+    from core import async_orchestrator, orchestrator
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MAX_ORDERS_PER_DAY", "1")
+    module = async_orchestrator if async_mode else orchestrator
+    scheduler = module.AsyncTradingSystemOrchestrator if async_mode else module.TradingSystemOrchestrator
+    monkeypatch.setattr(module, "is_market_open", lambda: True)
+    monkeypatch.setattr("agents.execution_agent.is_market_open", lambda: True)
+    monkeypatch.setattr(module, "ExecutionAgent", lambda config: execution_agent)
+    monkeypatch.setattr(execution_agent, "_reference_price", lambda *args, **kwargs: 100)
+    execution_agent.get_account = Mock(return_value=SimpleNamespace(
+        id="paper-account", cash=1000, equity=1000, last_equity=1000, buying_power=1000,
+    ))
+    execution_agent.get_positions = Mock(return_value=[])
+    execution_agent.client.get_clock.return_value.is_open = True
+    order = execution_agent.client.submit_order.return_value
+    order.status = "new"
+    order.filled_qty = "0"
+    order.filled_avg_price = None
+    submitted = {"done": False}
+
+    def submit(request):
+        submitted["done"] = True
+        return order
+
+    def open_orders(symbol=None):
+        if not submitted["done"]:
+            return []
+        return [SimpleNamespace(symbol=sample_trading_signal.symbol, side="buy")]
+
+    execution_agent.client.submit_order.side_effect = submit
+    execution_agent.get_open_orders = Mock(side_effect=open_orders)
+
+    mock_config.symbols = ["AAPL"]
+    system = scheduler(config=mock_config)
+    sample_trading_signal.qty = 1
+    sample_trading_signal.stop_loss = 95
+    sample_trading_signal.approved = True
+    second = copy(sample_trading_signal)
+    data = {"AAPL": SimpleNamespace(bars=[])}
+    system.data_agent.process = Mock(return_value=data)
+    system.data_agent.process_async = AsyncMock(return_value=data)
+    system.strategy_agent.process = Mock(return_value=[sample_trading_signal, second])
+    system.quant_agent.process = Mock(return_value=[sample_trading_signal, second])
+    system.risk_agent.process = Mock(return_value=[sample_trading_signal, second])
+    system.audit_agent.process = Mock(return_value=SimpleNamespace(summary="Offline test"))
+
+    if async_mode:
+        await system.run_async_pipeline(["AAPL"])
+    else:
+        system._run_iteration()
+
+    _, outcomes = system.audit_agent.process.call_args.args
+    assert len(outcomes) == 2
+    assert not outcomes[0].executed
+    assert "working BUY" in (outcomes[1].error or "")
+    assert execution_agent.client.submit_order.call_count == 1
+    assert sum(system.order_tracker.daily_order_count.values()) == 0
+    assert system.order_tracker.can_place_order(sample_trading_signal.symbol) == (True, None)
 
 
 def test_reconcile_canceled_partial_order_uses_only_confirmed_fill(

@@ -843,7 +843,8 @@ class TradingSystemOrchestrator:
                             result = self.execution_agent.submit_guarded_exit(signal.symbol, signal.qty)
                         execution_result.record_submission(result)
                         executed_count += int(execution_result.executed)
-                        if execution_result.order_id and not execution_result.error and signal.action == SignalAction.BUY:
+                        # An accepted day limit is not a position. Count it only after a fill.
+                        if signal.action == SignalAction.BUY and execution_result.executed:
                             position_symbols.add(signal.symbol)
                             self.order_tracker.record_order(signal.symbol)
 
