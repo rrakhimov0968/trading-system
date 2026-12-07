@@ -12,7 +12,7 @@ groq>=1.0.0                # For Groq API (1.0.0+ fixes httpx compatibility)
 # Data and analysis
 yfinance==0.2.36           # For market data
 # ta-lib==0.4.28             # Optional, commented out due to compilation failure
-pandas-ta>=0.3.14b0  # Technical analysis indicators (version depends on Python: >=0.4.67b0 for 3.12+, <0.4.67b0 for <3.12)
+# pandas-ta was removed from PyPI for Python 3.11 and is not imported.
 scipy>=1.11.4,<1.12.0      # Loosened if needed
 statsmodels>=0.14.1,<0.15.0 # Loosened if needed
 
@@ -40,4 +40,4 @@ streamlit==1.31.0          # Dashboard UI
 plotly==5.18.0             # Interactive charts for dashboard
 
 # Backtesting
-vectorbt==0.25.2           # Vectorized backtesting framework
+vectorbt==0.28.2           # Last 0.28 release still published; 0.25.2 was removed from PyPI
