@@ -704,7 +704,8 @@ class AsyncTradingSystemOrchestrator:
                             self.execution_agent.submit_guarded_exit, signal.symbol, signal.qty
                         )
                     execution.record_submission(result)
-                    if execution.order_id and not execution.error and signal.action == SignalAction.BUY:
+                    # An accepted day limit is not a position. Count it only after a fill.
+                    if signal.action == SignalAction.BUY and execution.executed:
                         position_symbols.add(signal.symbol)
                         self.order_tracker.record_order(signal.symbol)
                 except Exception as exc:
