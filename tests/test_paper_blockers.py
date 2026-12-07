@@ -13,7 +13,7 @@ import pytest
 import pytz
 
 from agents.audit_agent import AuditAgent
-from agents.data_agent import DataAgent, alpaca_request_window
+from agents.data_agent import DataAgent, alpaca_fetch_bounds, alpaca_request_window
 from agents.execution_agent import ExecutionAgent
 from agents.risk_agent import RiskAgent
 from config.settings import AlpacaConfig, AppConfig, DatabaseConfig, LLMConfig, LogLevel, TradingMode
@@ -285,6 +285,15 @@ def test_alpaca_window_ends_before_the_recent_sip_cutoff():
     historical_end = now - timedelta(days=10)
     _, end = alpaca_request_window(None, historical_end, now=now)
     assert end == historical_end
+
+
+def test_a_short_limit_requests_the_newest_bars_not_the_oldest():
+    now = datetime(2026, 12, 7, 14, 45, tzinfo=pytz.UTC)
+    start, end, request_limit = alpaca_fetch_bounds(None, None, 40, "1Day", now=now)
+    assert end == now - timedelta(minutes=16)
+    assert (end - start).days < 120
+    # The window holds fewer sessions than we ask for, so the newest day is included.
+    assert request_limit > (end - start).days
 
 
 def test_a_naive_end_is_not_labelled_utc():

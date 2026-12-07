@@ -57,6 +57,51 @@ def alpaca_request_window(
     return start, end
 
 
+def _history_span(timeframe: str, limit: int) -> timedelta:
+    """A window that holds a bit more than `limit` bars of this timeframe."""
+    tf = timeframe or "1Day"
+    digits = "".join(ch for ch in tf if ch.isdigit())
+    size = int(digits) if digits else 1
+    if "Min" in tf:
+        return timedelta(minutes=max(size, 1) * limit * 3)
+    if "Hour" in tf:
+        return timedelta(hours=max(size, 1) * limit * 3)
+    return timedelta(days=int(limit * 2) + 5)
+
+
+def alpaca_fetch_bounds(
+    start_date: Optional[datetime],
+    end_date: Optional[datetime],
+    limit: Optional[int],
+    timeframe: str,
+    now: Optional[datetime] = None,
+) -> Tuple[datetime, datetime, Optional[int]]:
+    """Start, end, and the limit to send Alpaca.
+
+    Alpaca returns the earliest `limit` bars in the window, so a short limit
+    over a year-long window drops the newest sessions. When the caller did
+    not choose a start, the window is shortened to just over `limit` sessions
+    and the request asks for more bars than that window can hold.
+    """
+    start, end = alpaca_request_window(start_date, end_date, now=now)
+    # Ask for more bars than the window should hold. `limit` itself would
+    # keep the earliest bars and drop the newest ones.
+    request_limit = (limit * 3) if limit else None
+    if start_date is None and limit:
+        start = max(start, end - _history_span(timeframe, limit))
+    return start, end, request_limit
+
+
+def _latest_bars(bars: list, limit: Optional[int]) -> list:
+    """The newest `limit` bars, oldest first."""
+    if not bars:
+        return bars
+    ordered = sorted(bars, key=lambda bar: bar.timestamp)
+    if limit and len(ordered) > limit:
+        return ordered[-limit:]
+    return ordered
+
+
 class DataAgent(BaseAgent):
     """
     Agent responsible for fetching market data from various providers.
@@ -269,9 +314,12 @@ class DataAgent(BaseAgent):
             
             alpaca_tf = tf_mapping.get(timeframe, TimeFrame.Day)
             
-            # Keep the window outside the recent-SIP delay. A naive timestamp is
-            # local wall time; labelling it UTC is what used to hide this 403.
-            start_date, end_date = alpaca_request_window(start_date, end_date)
+            # Keep the window outside the recent-SIP delay, and ask for the
+            # newest bars rather than the oldest `limit` of the last year.
+            wanted = limit
+            start_date, end_date, request_limit = alpaca_fetch_bounds(
+                start_date, end_date, limit, timeframe
+            )
             
             # Request bars
             request_params = StockBarsRequest(
@@ -279,7 +327,7 @@ class DataAgent(BaseAgent):
                 timeframe=alpaca_tf,
                 start=start_date,
                 end=end_date,
-                limit=limit
+                limit=request_limit
             )
             
             self.log_info(
@@ -437,6 +485,7 @@ class DataAgent(BaseAgent):
             
             self.log_info(f"Converted {len(bars)} bars for {symbol} from Alpaca response")
             bars = self._drop_incomplete_daily_bar(bars, timeframe)
+            bars = _latest_bars(bars, wanted)
             
             market_data = MarketData(symbol=symbol, bars=bars)
             
@@ -539,12 +588,14 @@ class DataAgent(BaseAgent):
             
             alpaca_tf = tf_mapping.get(timeframe, TimeFrame.Day)
             
-            start_date, end_date = alpaca_request_window(start_date, end_date)
-
-            # `limit` counts bars in the whole response. Passing it through
-            # unchanged gives the first symbol everything and the rest nothing.
+            # `limit` counts bars in the whole response, and it keeps the
+            # earliest bars. Widen it per symbol, then keep the newest ones.
+            wanted = limit
+            start_date, end_date, per_symbol_limit = alpaca_fetch_bounds(
+                start_date, end_date, limit, timeframe
+            )
             n_symbols = len(symbols_to_fetch)
-            request_limit = (limit * n_symbols) if limit else None
+            request_limit = (per_symbol_limit * n_symbols) if per_symbol_limit else None
             if request_limit and request_limit > ALPACA_MAX_BARS_PER_REQUEST:
                 self.log_info(
                     f"Batch of {n_symbols} symbols at {limit} bars would exceed "
@@ -666,6 +717,7 @@ class DataAgent(BaseAgent):
                         
                         if bars:
                             bars = self._drop_incomplete_daily_bar(bars, timeframe)
+                            bars = _latest_bars(bars, wanted)
                             market_data = MarketData(symbol=symbol, bars=bars)
                             if not self._validate_market_data(market_data, symbol):
                                 self.log_warning(f"Batch data validation failed for {symbol}; skipping")
