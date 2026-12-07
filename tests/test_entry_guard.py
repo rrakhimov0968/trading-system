@@ -513,6 +513,48 @@ def test_ambiguous_exit_blocks_retry_until_broker_confirms_terminal_state(execut
     assert next_request["client_order_id"] != original_request["client_order_id"]
 
 
+@pytest.mark.parametrize("status", ["new", "accepted"])
+def test_working_exit_is_not_sold_again(execution_agent, status):
+    agent = execution_agent
+    agent.client.get_clock.return_value.is_open = True
+    agent.get_open_orders = Mock(return_value=[])
+    agent.release_for_exit = Mock(return_value=5.0)
+    agent.process = Mock(return_value={"order_id": "exit-1", "status": status, "filled_qty": 0})
+
+    assert agent.submit_guarded_exit("AAPL", 5)["status"] == status
+
+    agent._order_by_client_id = Mock(return_value=SimpleNamespace(id="exit-1", status=status))
+    with pytest.raises(ExecutionError, match="Unresolved exit intent"):
+        agent.submit_guarded_exit("AAPL", 5)
+    agent.process.assert_called_once()
+
+
+def test_a_stop_that_will_not_cancel_blocks_the_market_sell(execution_agent, monkeypatch):
+    ticks = {"n": 0.0}
+
+    def monotonic():
+        ticks["n"] += 10.0
+        return ticks["n"]
+
+    monkeypatch.setattr("agents.execution_agent.time.monotonic", monotonic)
+    monkeypatch.setattr("agents.execution_agent.time.sleep", lambda *_a, **_k: None)
+    agent = execution_agent
+    agent.client.get_clock.return_value.is_open = True
+    stop = SimpleNamespace(id="stop-1", side="sell", type="stop", stop_price=95, symbol="AAPL")
+    agent.get_open_orders = Mock(return_value=[stop])
+    agent.process = Mock(side_effect=AssertionError("market sell"))
+
+    with pytest.raises(ExecutionError, match="Cannot establish sellable quantity"):
+        agent.submit_guarded_exit("AAPL", 5)
+    with pytest.raises(ExecutionError, match="Cannot establish sellable quantity"):
+        agent.submit_guarded_exit("AAPL", 5)
+
+    agent.process.assert_not_called()
+    agent.client.cancel_order_by_id.assert_called_with("stop-1")
+    agent.client.submit_order.assert_not_called()
+    assert agent.get_open_orders("AAPL") == [stop]
+
+
 def test_rejected_exit_restores_released_stop(execution_agent):
     from core.entry_guard import DefiniteOrderRejection
 

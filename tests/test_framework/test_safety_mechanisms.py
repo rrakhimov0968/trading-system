@@ -202,8 +202,32 @@ class TestPositionManagerStops:
             data_agent=data, database_manager=db,
         )
         result = manager.check_stops()
-        assert result["stop_orders_placed"] == 1
+        assert result["positions_checked"] == 1
+        assert result["stop_orders_placed"] == 0
+        assert result["symbols_exited"] == []
+        assert result["errors"] == []
         execution.submit_guarded_exit.assert_called_once_with("AAPL", 10.0)
+
+    def test_hard_stop_counts_the_exit_only_after_the_sell_fills(self, mock_config):
+        execution = Mock()
+        execution.get_positions.return_value = [
+            Mock(symbol="AAPL", avg_entry_price=100.0, current_price=90.0, qty=10)
+        ]
+        execution.submit_guarded_exit.return_value = {
+            "order_id": "exit", "status": "filled", "filled_qty": 10, "fill_price": 90.0,
+        }
+        data = Mock()
+        data.process.return_value = {}
+        db = Mock()
+        db.get_open_positions_with_strategy.return_value = []
+        manager = PositionManager(
+            config=mock_config, execution_agent=execution,
+            data_agent=data, database_manager=db,
+        )
+        result = manager.check_stops()
+        assert result["symbols_exited"] == ["AAPL"]
+        assert result["stop_orders_placed"] == 1
+        assert db.log_trade.call_args.kwargs["execution_result"].executed is True
 
 
 @pytest.mark.integration

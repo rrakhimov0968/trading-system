@@ -234,11 +234,14 @@ def test_strategy_exit_sells_after_releasing_the_stop():
     execution.release_for_exit.return_value = 15.0
     execution.process.return_value = {"order_id": "exit-1", "status": "new", "filled_qty": 0}
 
-    assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
+    manager = _position_manager(execution)
+    assert manager._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is None
 
     execution.release_for_exit.assert_called_once_with("QQQ")
     request = execution.process.call_args.args[0]
     assert request["symbol"] == "QQQ" and request["quantity"] == 15.0 and request["side"] == "sell"
+    recorded = manager.db_manager.log_trade.call_args.kwargs["execution_result"]
+    assert recorded.order_id == "exit-1" and recorded.executed is False
 
 
 def test_strategy_exit_reports_failure_when_the_stop_cannot_be_released():
@@ -262,16 +265,148 @@ def test_strategy_exit_never_sells_more_than_the_broker_reports():
     execution.release_for_exit.return_value = 4.0
     execution.process.return_value = {"order_id": "exit-1", "status": "new", "filled_qty": 0}
 
-    assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
+    assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is None
     assert execution.process.call_args.args[0]["quantity"] == 4.0
 
 
 def test_strategy_exit_sends_nothing_when_the_position_is_already_closed():
     execution = Mock()
-    execution.release_for_exit.return_value = 0.0
+    execution.submit_guarded_exit.return_value = {}
 
-    assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is True
+    assert _position_manager(execution)._execute_stop_loss("QQQ", 15.0, 654.41, reason="RSI > 70") is None
     execution.process.assert_not_called()
+
+
+def _held_position(symbol="QQQ", qty="15", price="90", entry="100"):
+    return SimpleNamespace(
+        symbol=symbol, qty=qty, qty_available=qty,
+        avg_entry_price=entry, current_price=price,
+    )
+
+
+@pytest.mark.parametrize("status", ["new", "accepted"])
+def test_acknowledged_market_sell_stays_unexecuted(status):
+    """A price on a new or accepted sell must not close the position early."""
+    execution = Mock()
+    execution.submit_guarded_exit.return_value = {
+        "order_id": "exit-1", "status": status, "filled_qty": 15, "fill_price": 98.0,
+    }
+    db = Mock()
+    manager = PositionManager(
+        config=_config(), execution_agent=execution, data_agent=Mock(), database_manager=db,
+    )
+
+    assert manager._execute_stop_loss("QQQ", 15.0, 98.0, reason="Hard stop") is None
+
+    recorded = db.log_trade.call_args.kwargs["execution_result"]
+    assert recorded.order_status == status
+    assert recorded.executed is False
+    assert recorded.filled_qty == 0
+    assert recorded.fill_price is None
+
+
+@pytest.mark.parametrize("status", ["new", "accepted"])
+def test_watchdog_keeps_a_submitted_sell_until_reconcile_records_the_fill(tmp_path, status):
+    from models.audit import ExecutionResult
+    from utils.database import DatabaseManager, TradeHistory
+
+    config = _config(database=DatabaseConfig(url=f"sqlite:///{tmp_path / 'watchdog.db'}"))
+    db = DatabaseManager(config=config)
+    buy = TradingSignal(
+        symbol="QQQ", action=SignalAction.BUY, strategy_name="MeanReversion",
+        confidence=1.0, timestamp=datetime.now(), price=100.0, qty=15, approved=True,
+    )
+    bought = ExecutionResult(signal=buy, execution_time=datetime.now())
+    bought.record_submission({
+        "order_id": "buy-1", "status": "filled", "filled_qty": 15, "fill_price": 100.0,
+    })
+    db.log_trade(buy, execution_result=bought)
+
+    execution = _execution_agent(open_orders_sequence=[[]], positions=[_held_position()])
+    execution.config = config
+    execution.client.get_clock.return_value.is_open = True
+    execution.process = Mock(return_value={
+        "order_id": "exit-1", "status": status, "filled_qty": 0,
+    })
+    broker_order = {
+        "value": SimpleNamespace(id="exit-1", status=status, filled_qty="0", filled_avg_price=None),
+    }
+    execution.client.get_order_by_id.side_effect = lambda order_id: broker_order["value"]
+    data = Mock()
+    data.process.return_value = {}
+    manager = PositionManager(
+        config=config, execution_agent=execution, data_agent=data, database_manager=db,
+    )
+
+    first = manager.check_stops()
+
+    assert first["positions_checked"] == 1
+    assert first["symbols_exited"] == []
+    assert first["stop_orders_placed"] == 0
+    assert first["errors"] == []
+    assert execution.process.call_count == 1
+    assert [row["symbol"] for row in db.get_open_positions_with_strategy()] == ["QQQ"]
+    with db.session() as session:
+        stored = session.query(TradeHistory).filter_by(order_id="exit-1").one()
+        assert stored.executed is False
+        assert stored.fill_price is None
+
+    second = manager.check_stops()
+
+    assert second["symbols_exited"] == []
+    assert second["errors"] == []
+    assert execution.process.call_count == 1
+    assert [row["symbol"] for row in db.get_open_positions_with_strategy()] == ["QQQ"]
+
+    broker_order["value"] = SimpleNamespace(
+        id="exit-1", status="filled", filled_qty="15", filled_avg_price="98.25",
+    )
+    execution.get_positions.return_value = []
+    third = manager.check_stops()
+
+    assert third["positions_checked"] == 0
+    assert third["symbols_exited"] == []
+    assert execution.process.call_count == 1
+    with db.session() as session:
+        stored = session.query(TradeHistory).filter_by(order_id="exit-1").one()
+        assert stored.executed is True
+        assert stored.qty == 15
+        assert stored.fill_price == 98.25
+    assert db.get_open_positions_with_strategy() == []
+
+
+def test_watchdog_keeps_shares_protected_when_the_stop_will_not_cancel(monkeypatch):
+    ticks = {"n": 0.0}
+
+    def monotonic():
+        ticks["n"] += 10.0
+        return ticks["n"]
+
+    monkeypatch.setattr("agents.execution_agent.time.monotonic", monotonic)
+    monkeypatch.setattr("agents.execution_agent.time.sleep", lambda *_a, **_k: None)
+
+    stop = _order("stop-1")
+    execution = _execution_agent(open_orders_sequence=[[stop]], positions=[_held_position()])
+    execution.config = _config()
+    execution.client.get_clock.return_value.is_open = True
+    execution.process = Mock(side_effect=AssertionError("market sell"))
+    data = Mock()
+    data.process.return_value = {}
+    db = Mock()
+    db.get_open_positions_with_strategy.return_value = []
+    manager = PositionManager(
+        config=_config(), execution_agent=execution, data_agent=data, database_manager=db,
+    )
+
+    first = manager.check_stops()
+    second = manager.check_stops()
+
+    assert first["symbols_exited"] == [] and second["symbols_exited"] == []
+    assert first["stop_orders_placed"] == 0 and second["stop_orders_placed"] == 0
+    assert any("Failed to execute stop-loss" in err for err in first["errors"])
+    execution.process.assert_not_called()
+    execution.client.cancel_order_by_id.assert_called_with("stop-1")
+    assert execution.get_open_orders("QQQ") == [stop]
 
 
 # --- Data requests and the risk gate --------------------------------------
@@ -368,11 +503,13 @@ def test_atr_stop_reads_bars_through_process_and_the_exit_is_recorded():
 
     assert stop is not None and stop > 95.0
     data.process.assert_called()
-    assert manager._execute_stop_loss("QQQ", 15.0, 98.0, reason="RSI > 70") is True
+    assert manager._execute_stop_loss("QQQ", 15.0, 98.0, reason="RSI > 70") is None
     db.log_trade.assert_called_once()
     recorded = db.log_trade.call_args.args[0]
     assert recorded.symbol == "QQQ" and recorded.action == SignalAction.SELL
-    assert db.log_trade.call_args.kwargs["execution_result"].order_id == "exit-9"
+    execution_result = db.log_trade.call_args.kwargs["execution_result"]
+    assert execution_result.order_id == "exit-9"
+    assert execution_result.executed is False
 
 
 def test_record_equity_writes_one_snapshot_and_swallows_a_database_error():
