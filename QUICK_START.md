@@ -18,7 +18,7 @@ This will:
 - ✅ Use async orchestrator (faster, event-driven)
 - ✅ Apply all 7 critical fixes automatically
 - ✅ Validate fractional shares support at startup
-- ✅ Use default symbols (SPY, QQQ, AAPL, GOOGL, NVDA)
+- ✅ Trade the S&P 100 (`TRADING_UNIVERSE=sp100`, the default)
 
 ### Required Environment Variables
 
@@ -26,16 +26,20 @@ This will:
 ```bash
 export ALPACA_API_KEY="your_key"
 export ALPACA_SECRET_KEY="your_secret"
-export TRADING_MODE="paper"  # or "live" for real trading
+export ALPACA_PAPER="true"
+export TRADING_MODE="paper"
 ```
+
+`TRADING_UNIVERSE` defaults to `sp100`, so the cash session loads S&P 100 constituents instead of `AAPL,MSFT,GOOGL`. Set `TRADING_UNIVERSE=symbols` to use `SYMBOLS` (default `AAPL,MSFT,GOOGL`). Leave `USE_SCANNER` off. Do not set `ALLOW_LIVE_TRADING`.
 
 **Recommended (for full features):**
 ```bash
 # Trading mode
 export TRADING_MODE="paper"
+export ALPACA_PAPER="true"
 
-# Symbols (default: SPY,QQQ,AAPL,GOOGL,NVDA)
-export SYMBOLS="SPY,QQQ,AAPL,GOOGL,NVDA"
+# S&P 100 is the default universe. SYMBOLS applies only when this is "symbols".
+export TRADING_UNIVERSE="sp100"
 
 # Tiered allocation (optional - disabled by default)
 export ENABLE_TIERED_ALLOCATION="false"  # Set to "true" to enable
@@ -54,6 +58,8 @@ export BASELINE_SYMBOLS="SPY,QQQ"
 
 ---
 
+`SYMBOLS` in the modes below is used only when `TRADING_UNIVERSE=symbols`. The default universe is the S&P 100.
+
 ## ⚙️ Configuration Modes
 
 ### Mode 1: Simple (No Tiered Allocation)
@@ -61,6 +67,7 @@ export BASELINE_SYMBOLS="SPY,QQQ"
 
 ```bash
 export TRADING_MODE="paper"
+export TRADING_UNIVERSE="symbols"
 export SYMBOLS="SPY,QQQ,AAPL"
 export ENABLE_TIERED_ALLOCATION="false"  # Disabled
 export ENABLE_FRACTIONAL_SHARES="true"
@@ -212,7 +219,10 @@ When you run `main.py`, it will:
 # Set environment variables
 export ALPACA_API_KEY="your_paper_key"
 export ALPACA_SECRET_KEY="your_paper_secret"
+export ALPACA_PAPER="true"
 export TRADING_MODE="paper"
+# This example is an explicit list. Omit TRADING_UNIVERSE to trade the S&P 100.
+export TRADING_UNIVERSE="symbols"
 export SYMBOLS="SPY,QQQ,AAPL,GOOGL,NVDA"
 export ENABLE_TIERED_ALLOCATION="false"
 export ENABLE_FRACTIONAL_SHARES="true"

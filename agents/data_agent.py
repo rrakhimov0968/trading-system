@@ -1,5 +1,6 @@
 """Data agent for fetching market data from various providers."""
 from datetime import datetime, timedelta
+from functools import partial
 from typing import List, Optional, Dict, Any, Tuple
 import pandas as pd
 import pytz
@@ -90,6 +91,31 @@ def alpaca_fetch_bounds(
     if start_date is None and limit:
         start = max(start, end - _history_span(timeframe, limit))
     return start, end, request_limit
+
+
+def chunk_symbols_for_bar_cap(
+    symbols: List[str],
+    bars_per_symbol: int,
+    max_bars: int = ALPACA_MAX_BARS_PER_REQUEST,
+) -> List[List[str]]:
+    """Split symbols so `bars_per_symbol * chunk` stays within the response cap.
+
+    The client asks for about 756 bars per symbol (`252 * 3`). At a 10,000-bar
+    cap that is 13 symbols per request (13 * 756 = 9,828).
+    """
+    if bars_per_symbol < 1:
+        raise ValueError("bars_per_symbol must be positive, got %s" % bars_per_symbol)
+    if max_bars < 1:
+        raise ValueError("max_bars must be positive, got %s" % max_bars)
+    size = max(1, max_bars // bars_per_symbol)
+    if not symbols:
+        return []
+    return [symbols[index:index + size] for index in range(0, len(symbols), size)]
+
+
+def _yahoo_ticker(symbol: str) -> str:
+    """Yahoo uses a dash for class shares. This book keeps Alpaca's `BRK.B`."""
+    return symbol.replace(".", "-")
 
 
 def _latest_bars(bars: list, limit: Optional[int]) -> list:
@@ -529,13 +555,13 @@ class DataAgent(BaseAgent):
         limit: int
     ) -> Dict[str, MarketData]:
         """
-        Fetch data for multiple symbols in a single batch API call.
-        
-        This is much more efficient than sequential fetching:
-        - 29 symbols = 1 API call (vs 29 calls)
-        - Faster execution (parallel processing on server side)
-        - Better rate limit utilization
-        
+        Fetch Alpaca bars for many symbols.
+
+        A request stays under the 10,000-bar multi-symbol cap. The client asks
+        for `limit * 3` bars per symbol (756 when limit is 252), so a book the
+        size of the S&P 100 is several chunks, not one request per symbol.
+        Each chunk is one HTTP request and one rate-limit token.
+
         Args:
             symbols: List of stock symbols to fetch
             timeframe: Bar timeframe
@@ -546,16 +572,16 @@ class DataAgent(BaseAgent):
         Returns:
             Dictionary mapping symbol to MarketData
         """
-        # Acquire rate limiter (only need 1 token for batch request)
-        if not self.rate_limiter.acquire(blocking=True, timeout=60.0):
-            raise AgentError(
-                f"Rate limiter timeout for batch request - too many requests",
-                correlation_id=self._correlation_id
-            )
-        
+        # One rate-limit token per HTTP request. Cache hits and the decision
+        # to split a book into chunks do not take a token.
         try:
-            # Validate all symbols
-            validated_symbols = [validate_symbol(s) for s in symbols]
+            requested_start, requested_end = start_date, end_date
+            validated_symbols = []
+            for raw_symbol in symbols:
+                try:
+                    validated_symbols.append(validate_symbol(raw_symbol))
+                except Exception as exc:
+                    self.log_warning("Skipping invalid symbol %s: %s" % (raw_symbol, exc))
             
             # Check cache for all symbols first
             results = {}
@@ -563,7 +589,7 @@ class DataAgent(BaseAgent):
             
             for symbol in validated_symbols:
                 cache_key = self._make_cache_key(
-                    symbol, timeframe, limit, start_date, end_date
+                    symbol, timeframe, limit, requested_start, requested_end
                 )
                 cached_data = self._get_from_cache(cache_key)
                 if cached_data:
@@ -592,27 +618,48 @@ class DataAgent(BaseAgent):
             # earliest bars. Widen it per symbol, then keep the newest ones.
             wanted = limit
             start_date, end_date, per_symbol_limit = alpaca_fetch_bounds(
-                start_date, end_date, limit, timeframe
+                requested_start, requested_end, limit, timeframe
             )
+            bars_each = per_symbol_limit or 1
+            chunks = chunk_symbols_for_bar_cap(symbols_to_fetch, bars_each)
+            if len(chunks) > 1:
+                self.log_info(
+                    f"Alpaca multi-symbol cap is {ALPACA_MAX_BARS_PER_REQUEST} bars; "
+                    f"{len(symbols_to_fetch)} symbols at {bars_each} bars each "
+                    f"need {len(chunks)} requests"
+                )
+                for chunk in chunks:
+                    try:
+                        results.update(
+                            self._fetch_alpaca_batch(
+                                chunk, timeframe, requested_start, requested_end, limit
+                            )
+                        )
+                    except Exception as e:
+                        self.log_warning(
+                            "Alpaca bar chunk failed for %s: %s" % (", ".join(chunk), e)
+                        )
+                self.log_info(
+                    f"Chunked fetch completed: {len(results)}/{len(symbols)} symbols"
+                )
+                return results
+
             n_symbols = len(symbols_to_fetch)
             request_limit = (per_symbol_limit * n_symbols) if per_symbol_limit else None
             if request_limit and request_limit > ALPACA_MAX_BARS_PER_REQUEST:
-                self.log_info(
-                    f"Batch of {n_symbols} symbols at {limit} bars would exceed "
-                    f"Alpaca's {ALPACA_MAX_BARS_PER_REQUEST} bar cap; fetching one by one"
+                request_limit = ALPACA_MAX_BARS_PER_REQUEST
+
+            # One token for this one request. A chunked parent returned above
+            # and did not take a token of its own.
+            if not self.rate_limiter.acquire(blocking=True, timeout=60.0):
+                raise AgentError(
+                    "Rate limiter timeout for Alpaca bar request",
+                    correlation_id=self._correlation_id
                 )
-                for symbol in symbols_to_fetch:
-                    try:
-                        results[symbol] = self._fetch_alpaca_data(
-                            symbol, timeframe, start_date, end_date, limit, strict_validation=False
-                        )
-                    except Exception as e:
-                        self.log_warning(f"Failed to fetch {symbol}: {e}")
-                return results
 
             self.log_info(
                 f"Batch fetching {n_symbols} symbols from Alpaca "
-                f"(1 API call instead of {n_symbols})"
+                f"(1 API call, 1 rate-limit token)"
             )
             
             request_params = StockBarsRequest(
@@ -724,7 +771,7 @@ class DataAgent(BaseAgent):
                                 continue
                             # Cache the result
                             cache_key = self._make_cache_key(
-                                symbol, timeframe, limit, start_date, end_date
+                                symbol, timeframe, limit, requested_start, requested_end
                             )
                             self._cache_data(cache_key, market_data)
                             results[symbol] = market_data
@@ -811,7 +858,7 @@ class DataAgent(BaseAgent):
             
             # Fetch data with error handling for Yahoo Finance API issues
             try:
-                ticker = yf.Ticker(symbol)
+                ticker = yf.Ticker(_yahoo_ticker(symbol))
                 df = ticker.history(
                     start=start_date,
                     end=end_date,
@@ -1121,13 +1168,9 @@ class DataAgent(BaseAgent):
                 self.log_debug(f"Using cached data for {validated_symbol}")
                 return cached_data
             
-            # Acquire rate limiter before making API call (for Alpaca)
-            if provider == DataProvider.ALPACA:
-                if not await self.rate_limiter.acquire_async(blocking=True, timeout=60.0):
-                    raise AgentError(
-                        f"Rate limiter timeout for {validated_symbol} - too many requests",
-                        correlation_id=self._correlation_id
-                    )
+            # Do not take a rate-limit token here. `_fetch_alpaca_data` takes
+            # one token for its single request. Taking another here counted
+            # two tokens per symbol.
             
             # Fetch data using async wrapper around sync methods
             # Since yfinance and Alpaca clients are sync, we wrap them in executor
@@ -1217,6 +1260,23 @@ class DataAgent(BaseAgent):
             start_date = datetime.now() - timedelta(days=365)
         if not end_date:
             end_date = datetime.now()
+
+        # Alpaca: one multi-symbol request per chunk, one rate-limit token each.
+        # Yahoo stays one symbol at a time, and only when it is the provider
+        # (ALPACA_API_KEY is absent). Do not fill Alpaca gaps from Yahoo.
+        if self.provider == DataProvider.ALPACA and len(symbols) > 1:
+            loop = await self._get_event_loop()
+            return await loop.run_in_executor(
+                None,
+                partial(
+                    self._fetch_alpaca_batch,
+                    symbols,
+                    timeframe,
+                    start_date,
+                    end_date,
+                    limit,
+                ),
+            )
         
         # Create async tasks for all symbols
         tasks = [
@@ -1230,7 +1290,6 @@ class DataAgent(BaseAgent):
             
             # Process results - separate validation errors from real API errors
             results = {}
-            failed_symbols = []
             
             for symbol, result in zip(symbols, results_list):
                 if isinstance(result, Exception):
@@ -1241,44 +1300,10 @@ class DataAgent(BaseAgent):
                             f"No data available for {symbol} from {self.provider.value} "
                             f"(market may be closed): {error_msg}"
                         )
-                        failed_symbols.append(symbol)
                     else:
                         self.log_exception(f"Failed to fetch data for {symbol}", result)
-                        failed_symbols.append(symbol)
                     continue
                 results[symbol] = result
-            
-            # Try Yahoo Finance fallback for symbols that failed due to validation/no data
-            if failed_symbols and self.provider != DataProvider.YAHOO:
-                self.log_info(f"Attempting Yahoo Finance fallback for {len(failed_symbols)} symbols...")
-                try:
-                    import yfinance as yf
-                    
-                    yahoo_tasks = [
-                        self.fetch_data_async(
-                            symbol,
-                            timeframe,
-                            start_date,
-                            end_date,
-                            limit,
-                            provider=DataProvider.YAHOO,
-                        )
-                        for symbol in failed_symbols
-                    ]
-                    
-                    yahoo_results = await asyncio.gather(*yahoo_tasks, return_exceptions=True)
-                    
-                    for symbol, result in zip(failed_symbols, yahoo_results):
-                        if isinstance(result, Exception):
-                            self.log_warning(f"Yahoo Finance fallback also failed for {symbol}: {result}")
-                        else:
-                            results[symbol] = result
-                            self.log_info(f"Successfully fetched {symbol} from Yahoo Finance fallback")
-                    
-                except ImportError:
-                    self.log_warning("yfinance not available for fallback")
-                except Exception as e:
-                    self.log_warning(f"Yahoo Finance fallback failed: {e}")
             
             self.log_info(
                 f"Successfully fetched data for {len(results)}/{len(symbols)} symbols asynchronously",

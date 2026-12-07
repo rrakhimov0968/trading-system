@@ -305,7 +305,8 @@ class RiskAgent(BaseAgent):
             
             if qty < 1:
                 raise RiskCheckError(
-                    f"Calculated quantity < 1: {qty} (position_value=${position_value:.2f}, price=${signal.price:.2f})",
+                    f"Skipped {signal.symbol}, not traded: whole-share quantity is {qty} "
+                    f"(position_value=${position_value:.2f}, price=${signal.price:.2f})",
                     correlation_id=self._correlation_id
                 )
             

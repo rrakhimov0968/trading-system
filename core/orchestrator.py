@@ -24,7 +24,7 @@ from core.orchestrator_integration import (
     initialize_tier_tracker,
     initialize_signal_validator,
     initialize_tiered_sizer,
-    load_focus_symbols,
+    symbols_for_session,
     load_symbol_tier_mapping
 )
 from agents.market_regime_agent import MarketRegimeAgent
@@ -168,7 +168,11 @@ class TradingSystemOrchestrator:
         logger.info("=" * 60)
         logger.info("Trading System Orchestrator Starting")
         logger.info(f"Mode: {self.config.trading_mode.value}")
-        logger.info(f"Symbols: {', '.join(self.config.symbols)}")
+        logger.info(
+            "Universe: %s (%s symbols)"
+            % (getattr(self.config, "trading_universe", "symbols"), len(self.config.symbols or []))
+        )
+        logger.info(f"Symbols: {', '.join(self.config.symbols or [])}")
         logger.info(f"Loop interval: {self.config.loop_interval_seconds} seconds")
         logger.info("=" * 60)
         
@@ -470,8 +474,8 @@ class TradingSystemOrchestrator:
             # Step 1: Fetch market data
             logger.info("Step 1: Fetching market data...")
             try:
-                # Use focus symbols (scanner-driven or all configured)
-                symbols_to_fetch = load_focus_symbols(self.config)
+                # S&P 100 uses the constituent list. Other universes may use the scanner.
+                symbols_to_fetch = symbols_for_session(self.config)
                 
                 market_data = self.data_agent.process(
                     symbols=symbols_to_fetch,

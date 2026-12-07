@@ -7,6 +7,8 @@ from enum import Enum
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 
+from core.universe import resolve_trading_universe
+
 # Load environment variables once at module level
 load_dotenv()
 
@@ -225,6 +227,9 @@ class AppConfig:
     signal_timeframe: str = "1Day"  # Bar timeframe for strategy signals
     daily_signal_once_per_session: bool = True  # For 1Day bars, run strategy signals once per ET session
     symbols: List[str] = None  # Symbols to monitor
+    # sp100 (default) loads S&P 100 constituents and ignores SYMBOLS.
+    # symbols keeps SYMBOLS, which defaults to AAPL, MSFT, GOOGL.
+    trading_universe: str = "sp100"
     # Strategy agent settings (deterministic by default in from_env; optional local Ollama or Groq)
     strategy_use_llm: Optional[bool] = None  # None = auto (use configured provider if set, else deterministic)
     strategy_config: Dict[str, Any] = field(default_factory=dict)  # Forwarded to strategy instances
@@ -277,9 +282,11 @@ class AppConfig:
             DataProviderConfig.yahoo_from_env()
         )
         
-        # Parse symbols list
-        symbols_str = os.getenv("SYMBOLS", "AAPL,MSFT,GOOGL")
-        symbols = [s.strip().upper() for s in symbols_str.split(",") if s.strip()]
+        # TRADING_UNIVERSE=sp100 (default) replaces the three-name list with
+        # current S&P 100 constituents. TRADING_UNIVERSE=symbols keeps SYMBOLS,
+        # which still defaults to AAPL, MSFT, GOOGL. The scanner and
+        # BASELINE_SYMBOLS are not this universe.
+        trading_universe, symbols = resolve_trading_universe()
 
         strategy_config_raw = os.getenv("STRATEGY_CONFIG_JSON", "{}")
         try:
@@ -303,6 +310,7 @@ class AppConfig:
             signal_timeframe=os.getenv("SIGNAL_TIMEFRAME", "1Day"),
             daily_signal_once_per_session=os.getenv("DAILY_SIGNAL_ONCE_PER_SESSION", "true").lower() == "true",
             symbols=symbols,
+            trading_universe=trading_universe,
             strategy_use_llm=os.getenv("STRATEGY_USE_LLM", "false").lower() == "true",
             strategy_config=strategy_config,
             enable_news_veto=os.getenv("ENABLE_NEWS_VETO", "false").lower() == "true",

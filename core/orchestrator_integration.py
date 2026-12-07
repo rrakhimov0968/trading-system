@@ -64,6 +64,24 @@ def load_symbol_tier_mapping(config: AppConfig) -> Dict[str, str]:
     return mapping
 
 
+def symbols_for_session(config: AppConfig) -> List[str]:
+    """Symbols for this session.
+
+    The S&P 100 universe is the constituent list on the config. The scanner
+    and baseline ETFs are not applied to it. `TRADING_UNIVERSE=symbols` keeps
+    the previous focus-list behavior, including the three-name default.
+    """
+    if getattr(config, "trading_universe", "") == "sp100":
+        symbols = list(config.symbols or [])
+        logger.info(
+            "Using S&P 100 universe: %s symbols "
+            "(scanner and baseline ETFs are not applied)",
+            len(symbols),
+        )
+        return symbols
+    return load_focus_symbols(config)
+
+
 def load_focus_symbols(config: AppConfig, scanner_file: Optional[Path] = None) -> List[str]:
     """
     Load symbols to monitor (scanner-driven or all configured symbols).
