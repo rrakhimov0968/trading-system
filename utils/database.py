@@ -664,6 +664,7 @@ class DatabaseManager:
                 'qty': int,
                 'stop_loss': float,
                 'timestamp': datetime,
+                'opened_at': datetime,
                 'correlation_id': str
             }
         """
@@ -685,6 +686,7 @@ class DatabaseManager:
                     price = float(order.fill_price or order.price or 0.0)
 
                     if order.action == SignalAction.BUY:
+                        opened_at = order.execution_time or order.timestamp
                         if order.symbol not in position_map:
                             position_map[order.symbol] = {
                                 'symbol': order.symbol,
@@ -693,6 +695,7 @@ class DatabaseManager:
                                 'qty': qty,
                                 'stop_loss': order.stop_loss,
                                 'timestamp': order.timestamp,
+                                'opened_at': opened_at,
                                 'correlation_id': order.correlation_id or order.id,
                             }
                         else:
@@ -705,7 +708,8 @@ class DatabaseManager:
                             )
                             existing['qty'] = total_qty
                             existing['strategy_name'] = order.strategy_name or existing['strategy_name']
-                            existing['timestamp'] = order.timestamp
+                            # The position opened on the first fill. A later add must
+                            # not move that time, or pre-entry bars become eligible.
                     elif order.action == SignalAction.SELL:
                         if order.symbol in position_map:
                             position_map[order.symbol]['qty'] -= qty

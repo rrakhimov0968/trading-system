@@ -11,6 +11,7 @@ from datetime import datetime
 
 from agents.execution_agent import ExecutionAgent
 from agents.data_agent import DataAgent
+from core.exits import post_entry_rolling_low_exit
 from core.strategies.indicators import calculate_atr, calculate_rsi
 from models.market_data import MarketData
 from models.enums import OrderSide
@@ -158,12 +159,15 @@ class PositionManager:
                         f"Current=${current_price:.2f}, Qty={quantity}"
                     )
                     
-                    # Check strategy-specific exit conditions first (smart exits)
+                    # Check strategy-specific exit conditions first (smart exits).
+                    # opened_at is the fill, so a low from before the open cannot sell.
+                    opened_at = strategy_info.get("opened_at") or strategy_info.get("timestamp")
                     strategy_exit_triggered = self._check_strategy_exit(
                         symbol=symbol,
                         strategy_name=strategy_name,
                         entry_price=entry_price,
-                        current_price=current_price
+                        current_price=current_price,
+                        opened_at=opened_at,
                     )
                     
                     if strategy_exit_triggered:
@@ -193,13 +197,16 @@ class PositionManager:
                         results["errors"].append(f"{symbol}: Could not calculate stop price")
                         continue
                     
-                    # Rest a broker stop while the position is still above it.
+                    # The broker stop and this trigger are the same price. A tighter
+                    # internal number is not used while Alpaca still rests the original.
                     planned_stop = float(strategy_info.get("stop_loss") or 0)
-                    if planned_stop and planned_stop > stop_price:
-                        stop_price = planned_stop
-                    if current_price > stop_price:
-                        if not self.execution_agent.ensure_protective_stop(symbol, quantity, planned_stop or stop_price):
-                            results["errors"].append(f"{symbol}: Broker stop coverage unconfirmed")
+                    desired_stop = max(stop_price, planned_stop) if planned_stop > 0 else stop_price
+                    trigger = self._aligned_stop_price(
+                        symbol, quantity, current_price, desired_stop, results["errors"],
+                    )
+                    if trigger is None:
+                        continue
+                    stop_price = trigger
 
                     # Check if hard stop-loss triggered
                     if current_price <= stop_price:
@@ -245,12 +252,83 @@ class PositionManager:
             results["errors"].append(error_msg)
             return results
     
+    def _aligned_stop_price(
+        self,
+        symbol: str,
+        quantity: float,
+        current_price: float,
+        desired_stop: float,
+        errors: List[str],
+    ) -> Optional[float]:
+        """Price the watchdog may act on, matching the stop Alpaca is resting.
+
+        Above ``desired_stop``, the broker stop is moved to that price for the
+        filled quantity. If the old stop will not cancel, its price is kept
+        and no second sell is sent. At or through ``desired_stop``, that price
+        is returned so the guarded exit can run. None means orders could not
+        be read, so this cycle does not sell.
+        """
+        if current_price > desired_stop:
+            if not self.execution_agent.ensure_protective_stop(symbol, quantity, desired_stop):
+                errors.append(f"{symbol}: Broker stop coverage unconfirmed")
+            active = self._active_stop_price(symbol, errors)
+            if active is None:
+                return None
+            if active <= 0:
+                # Nothing is resting. A failed place must not disable the hard stop.
+                return desired_stop
+            if active < desired_stop - 0.005:
+                # The tighter price is not at the broker. Do not act on it.
+                logger.warning(
+                    "%s keeping broker stop %.2f; tighter stop %.2f is not resting",
+                    symbol, active, desired_stop,
+                )
+                return active
+            return active
+        # Price is through the watchdog stop. The guarded exit cancels a
+        # resting stop first and does not send a second sell if it stays up.
+        return desired_stop
+
+    def _active_stop_price(self, symbol: str, errors: List[str]) -> Optional[float]:
+        """Lowest resting protective price, 0 when none exists, None when unknown."""
+        stops = self._read_protective_stops(symbol)
+        if stops is None:
+            errors.append(f"{symbol}: Broker stop state unknown")
+            return None
+        prices = []
+        for order in stops:
+            try:
+                price = float(getattr(order, "stop_price", None))
+            except (TypeError, ValueError):
+                continue
+            if price > 0:
+                prices.append(price)
+        if not prices:
+            return 0.0
+        return min(prices)
+
+    def _read_protective_stops(self, symbol: str) -> Optional[list]:
+        reader = getattr(self.execution_agent, "protective_stops", None)
+        if not callable(reader):
+            return []
+        try:
+            stops = reader(symbol)
+        except Exception as exc:
+            logger.warning("Could not read protective stops for %s: %s", symbol, exc)
+            return None
+        if stops is None:
+            return None
+        if isinstance(stops, list):
+            return stops
+        return []
+
     def _check_strategy_exit(
         self,
         symbol: str,
         strategy_name: str,
         entry_price: float,
-        current_price: float
+        current_price: float,
+        opened_at: Optional[datetime] = None,
     ) -> Optional[Dict[str, str]]:
         """
         Check strategy-specific exit conditions.
@@ -299,11 +377,24 @@ class PositionManager:
                     if pd.notna(current_rsi):
                         if current_rsi > 70:
                             return {"reason": f"RSI {current_rsi:.2f} > 70 - Target reached (mean reversion complete)"}
-                        
-                        # Check for breakdown below entry level (failure case)
-                        recent_low = float(df['low'].iloc[-20:].min())
-                        if entry_price > 0 and recent_low < entry_price * 0.96:
-                            return {"reason": f"New low ${recent_low:.2f} (>4% below entry ${entry_price:.2f}) - Mean reversion failing"}
+
+                        # Intended exit: a low after the open that is more than 4%
+                        # under the entry. The original window, which includes
+                        # pre-entry prices, is baseline_rolling_20_day_low_exit.
+                        window = df.iloc[-20:]
+                        recent_low = post_entry_rolling_low_exit(
+                            window["low"].tolist(),
+                            list(window.index),
+                            entry_price,
+                            opened_at,
+                        )
+                        if recent_low is not None:
+                            return {
+                                "reason": (
+                                    f"New low ${recent_low:.2f} (>4% below entry "
+                                    f"${entry_price:.2f}) - Mean reversion failing"
+                                )
+                            }
             
             # Breakout failure needs the channel level from the entry bar.
             # Price sitting inside today's channel is the normal case, so it is

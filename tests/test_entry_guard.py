@@ -481,10 +481,19 @@ async def test_equity_halt_keeps_async_watchdog_and_reconciliation_running(monke
     ("stop", 5, 0, 95, True),
 ])
 def test_working_sell_counts_as_protection_only_with_stop_coverage(
-    execution_agent, order_type, quantity, filled, stop, protected
+    execution_agent, order_type, quantity, filled, stop, protected, monkeypatch
 ):
+    ticks = {"n": 0.0}
+
+    def monotonic():
+        ticks["n"] += 10.0
+        return ticks["n"]
+
+    monkeypatch.setattr("agents.execution_agent.time.monotonic", monotonic)
+    monkeypatch.setattr("agents.execution_agent.time.sleep", lambda *_a, **_k: None)
+    execution_agent.get_positions = Mock(return_value=[SimpleNamespace(symbol="AAPL", qty="5")])
     execution_agent.get_open_orders = Mock(return_value=[
-        SimpleNamespace(side="sell", type=order_type, qty=quantity, filled_qty=filled, stop_price=stop)
+        SimpleNamespace(side="sell", type=order_type, qty=quantity, filled_qty=filled, stop_price=stop, id="ord-1")
     ])
     assert execution_agent.ensure_protective_stop("AAPL", 5, 95) is protected
     execution_agent.client.submit_order.assert_not_called()
