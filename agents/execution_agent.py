@@ -499,26 +499,144 @@ class ExecutionAgent(BaseAgent):
                 return True
         return False
 
+    def protective_stops(self, symbol: str) -> Optional[list]:
+        """Resting protective stop sells, or None when open orders cannot be read."""
+        try:
+            orders = self.get_open_orders(symbol)
+        except Exception as exc:
+            self.log_warning(f"Could not read open orders for {symbol}: {exc}")
+            return None
+        return [order for order in orders if self._is_protective_stop(order)]
+
+    def _filled_long_qty(self, symbol: str) -> Optional[float]:
+        """Broker long quantity. None when the position cannot be read. Zero is flat."""
+        try:
+            positions = self.get_positions()
+        except Exception as exc:
+            self.log_warning(f"Could not read the {symbol} position: {exc}")
+            return None
+        for position in positions:
+            if getattr(position, "symbol", None) != symbol:
+                continue
+            qty = _optional_float(getattr(position, "qty", None))
+            if qty is None:
+                return None
+            return qty if qty > 0 else 0.0
+        return 0.0
+
+    @staticmethod
+    def _stop_remaining(order: Any) -> float:
+        qty = _optional_float(getattr(order, "qty", None)) or 0.0
+        filled = _optional_float(getattr(order, "filled_qty", None)) or 0.0
+        return max(qty - filled, 0.0)
+
+    def _stops_cover(self, stops: list, qty: float, stop_price: float) -> bool:
+        """True when resting stops sell exactly the filled long at or above stop_price."""
+        remaining = 0.0
+        for order in stops:
+            price = _optional_float(getattr(order, "stop_price", None)) or 0.0
+            if price < stop_price - 0.005:
+                return False
+            remaining += self._stop_remaining(order)
+        return abs(remaining - qty) <= 1e-6
+
+    def _wait_until_stops_gone(self, symbol: str, wait_seconds: float) -> bool:
+        deadline = time.monotonic() + max(wait_seconds, 0.0)
+        while True:
+            try:
+                remaining = [
+                    order for order in self.get_open_orders(symbol) if self._is_protective_stop(order)
+                ]
+            except Exception as exc:
+                self.log_warning(f"Could not confirm stop cancel for {symbol}: {exc}")
+                return False
+            if not remaining:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+
+    def _cancel_protective_stops(self, symbol: str, stops: list, wait_seconds: float = 5.0) -> bool:
+        """Cancel resting stops. False means at least one is still working."""
+        for order in stops:
+            try:
+                self.client.cancel_order_by_id(order.id)
+                self.log_info(f"Cancelling resting stop {order.id} for {symbol} to reconcile protection")
+            except Exception as exc:
+                self.log_warning(f"Cancel request for stop {order.id} on {symbol} failed: {exc}")
+        return self._wait_until_stops_gone(symbol, wait_seconds)
+
     def ensure_protective_stop(self, symbol: str, qty: float, stop_price: float) -> bool:
-        """Rest a GTC stop sell if one is not already working. Does not replace an existing stop."""
+        """Rest a GTC stop sell for the filled long quantity at ``stop_price``.
+
+        The stop covers the broker's filled long and is never larger than that
+        quantity, so it cannot open a short. A looser or wrong-sized stop is
+        cancelled and replaced. If that stop will not cancel, no second sell
+        is sent.
+        """
         if qty <= 0 or stop_price <= 0:
             return False
         try:
-            sells = [o for o in self.get_open_orders(symbol) if self._order_field(o, "side") == "sell"]
+            orders = self.get_open_orders(symbol)
         except Exception as exc:
             self.log_error(f"Cannot verify protection for {symbol}: {exc}")
             return False
-        if sells:
-            return any(
-                self._is_protective_stop(order)
-                and (_optional_float(getattr(order, "qty", None)) or 0)
-                - (_optional_float(getattr(order, "filled_qty", None)) or 0) >= qty - 1e-6
-                and (_optional_float(getattr(order, "stop_price", None)) or 0) >= stop_price - 0.005
-                for order in sells
-            )
+        sells = [order for order in orders if self._order_field(order, "side") == "sell"]
+        if any(not self._is_protective_stop(order) for order in sells):
+            self.log_info(f"An exit is already working for {symbol}; not sending another sell")
+            return False
+
+        broker_qty = self._filled_long_qty(symbol)
+        stops = [order for order in sells if self._is_protective_stop(order)]
+        if broker_qty is None:
+            # No confirmed fill. Do not cancel a working stop, and do not sell
+            # more than the quantity the caller already reconciled.
+            if stops:
+                if self._stops_cover(stops, float(qty), stop_price):
+                    return True
+                self.log_error(
+                    f"Not replacing the {symbol} stop without a confirmed filled quantity"
+                )
+                return False
+            order_qty = float(qty)
+            replaced = False
+        elif broker_qty <= 0:
+            if stops and not self._cancel_protective_stops(symbol, stops):
+                self.log_error(
+                    f"Protective stop for flat {symbol} will not cancel; not sending a second sell"
+                )
+                return False
+            return True
+        else:
+            # Cover the filled long. A larger sell would open a short.
+            order_qty = broker_qty
+            if stops and self._stops_cover(stops, order_qty, stop_price):
+                return True
+            if stops and not self._cancel_protective_stops(symbol, stops):
+                self.log_error(
+                    f"Protective stop for {symbol} will not cancel; not sending a second sell"
+                )
+                return False
+            replaced = bool(stops)
+
+        if replaced:
+            broker_qty = self._filled_long_qty(symbol)
+            if broker_qty is None:
+                self.log_error(f"Not replacing the {symbol} stop without a confirmed filled quantity")
+                return False
+            if broker_qty <= 0:
+                return True
+            order_qty = broker_qty
+        if order_qty <= 0:
+            return False
+        submitted_qty = round(float(order_qty), 6)
+        if submitted_qty > order_qty:
+            submitted_qty = math.floor(order_qty * 1_000_000) / 1_000_000
+        if submitted_qty <= 0:
+            return False
         order_data = StopOrderRequest(
             symbol=symbol,
-            qty=round(float(qty), 6),
+            qty=submitted_qty,
             side=AlpacaOrderSide.SELL,
             time_in_force=TimeInForce.GTC,
             stop_price=round(float(stop_price), 2),
@@ -526,7 +644,7 @@ class ExecutionAgent(BaseAgent):
         )
         try:
             self._submit_idempotent(order_data)
-            self.log_info(f"Resting stop for {symbol}: sell {qty} at ${stop_price:.2f}")
+            self.log_info(f"Resting stop for {symbol}: sell {submitted_qty} at ${stop_price:.2f}")
             return True
         except Exception as e:
             self.log_warning(f"Could not rest a stop for {symbol}: {e}")

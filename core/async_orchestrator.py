@@ -22,6 +22,7 @@ from models.market_data import MarketData
 from utils.event_bus import EventBus
 from utils.exceptions import TradingSystemError
 from utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
+from core.broker_state import apply_broker_reconciliation
 from core.market_hours import is_market_open, get_market_status_message
 from core.position_manager import PositionManager
 from core.signal_schedule import SignalSchedule
@@ -96,6 +97,7 @@ class AsyncTradingSystemOrchestrator:
             cooldown_minutes=1440,  # 24 hour cooldown
             max_orders_per_day=int(os.getenv("MAX_ORDERS_PER_DAY", "10"))
         )
+        self.broker_state = None
         self.signal_schedule = SignalSchedule()
         self.news_veto = NewsVetoChecker(config=config) if getattr(config, "enable_news_veto", False) else None
         
@@ -300,43 +302,24 @@ class AsyncTradingSystemOrchestrator:
         try:
             # Get positions from broker
             alpaca_positions = await self._async_process(self.execution_agent.get_positions)
-            alpaca_symbols = {pos.symbol for pos in alpaca_positions}
-            
-            # Get positions from order tracker (symbols we've placed orders for)
-            tracked_symbols = set(self.order_tracker.last_order_time.keys())
+            orders_known = True
             try:
                 open_orders = await self._async_process(self.execution_agent.get_open_orders)
-                working_symbols = {order.symbol for order in open_orders}
+                if not isinstance(open_orders, list):
+                    open_orders = list(open_orders)
             except Exception as order_error:
                 logger.error(
                     f"Could not read open orders during reconciliation: {order_error}. "
                     "Leaving cooldowns in place."
                 )
-                working_symbols = set(tracked_symbols)
-            
-            # An accepted order that has not filled yet is still working.
-            missing_in_alpaca = tracked_symbols - alpaca_symbols - working_symbols
-            missing_in_tracker = alpaca_symbols - tracked_symbols
-            
-            if missing_in_alpaca:
-                logger.warning(
-                    f"⚠️  Tracked positions not in broker: {missing_in_alpaca} "
-                    f"(May have been manually closed)"
-                )
-                # Clear from tracker
-                for symbol in missing_in_alpaca:
-                    self.order_tracker.clear_tracking(symbol)
-            
-            if missing_in_tracker:
-                logger.warning(
-                    f"⚠️  Broker positions not tracked: {missing_in_tracker} "
-                    f"(May have been manually opened)"
-                )
-                # Track for the cooldown only. A position that already exists is
-                # not an order placed today and must not use up the daily cap.
-                for symbol in missing_in_tracker:
-                    self.order_tracker.track_position(symbol)
-            
+                open_orders = None
+                orders_known = False
+
+            # Filled quantities, pending orders, and active stop prices.
+            self.broker_state = apply_broker_reconciliation(
+                self.order_tracker, alpaca_positions, open_orders, orders_known,
+            )
+
             # Log position values
             total_position_value = sum(
                 float(pos.qty) * float(pos.current_price)
