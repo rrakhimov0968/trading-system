@@ -23,6 +23,7 @@ from utils.event_bus import EventBus
 from utils.exceptions import TradingSystemError
 from utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from core.broker_state import apply_broker_reconciliation
+from core.fill_history import record_broker_fills_for_reconciliation
 from core.market_hours import is_market_open, get_market_status_message
 from core.position_manager import PositionManager
 from core.signal_schedule import SignalSchedule
@@ -319,6 +320,7 @@ class AsyncTradingSystemOrchestrator:
             self.broker_state = apply_broker_reconciliation(
                 self.order_tracker, alpaca_positions, open_orders, orders_known,
             )
+            await self._async_process(self._record_reconciled_fills)
 
             # Log position values
             total_position_value = sum(
@@ -338,6 +340,15 @@ class AsyncTradingSystemOrchestrator:
             
         except Exception as e:
             logger.error(f"Error reconciling positions: {e}", exc_info=True)
+
+    def _record_reconciled_fills(self) -> None:
+        """Store broker fills for positions that appeared or disappeared."""
+        try:
+            record_broker_fills_for_reconciliation(
+                self.db_manager, self.execution_agent, self.broker_state,
+            )
+        except Exception:
+            logger.exception("Could not record broker fills from reconciliation")
     
     async def _handle_data_ready(self, market_data: Dict[str, MarketData]) -> None:
         """Handle data_ready event - trigger StrategyAgent (after regime check)."""

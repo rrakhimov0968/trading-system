@@ -112,12 +112,16 @@ def apply_broker_reconciliation(order_tracker, positions, orders, orders_known: 
     missing_in_alpaca = tracked_symbols - alpaca_symbols - working_symbols
     missing_in_tracker = alpaca_symbols - tracked_symbols
 
+    # Capture the tracking clock before it is cleared. A stop can fill with
+    # no exit from this process; the caller uses this time to find that fill.
+    closed_positions = {}
     if missing_in_alpaca:
         logger.warning(
             f"⚠️  Tracked positions not in broker: {missing_in_alpaca} "
             f"(May have been manually closed)"
         )
         for symbol in missing_in_alpaca:
+            closed_positions[symbol] = order_tracker.last_order_time.get(symbol)
             order_tracker.clear_tracking(symbol)
 
     if missing_in_tracker:
@@ -150,4 +154,6 @@ def apply_broker_reconciliation(order_tracker, positions, orders, orders_known: 
                     filled,
                 )
 
+    snapshot["closed_positions"] = closed_positions
+    snapshot["opened_positions"] = sorted(missing_in_tracker)
     return snapshot

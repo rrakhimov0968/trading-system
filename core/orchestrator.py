@@ -19,6 +19,7 @@ from models.signal import SignalAction
 from utils.exceptions import TradingSystemError
 from utils.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from core.broker_state import apply_broker_reconciliation
+from core.fill_history import record_broker_fills_for_reconciliation
 from core.market_hours import is_market_open, get_market_status_message
 from core.position_manager import PositionManager
 from core.orchestrator_integration import (
@@ -388,6 +389,7 @@ class TradingSystemOrchestrator:
             self.broker_state = apply_broker_reconciliation(
                 self.order_tracker, alpaca_positions, open_orders, orders_known,
             )
+            self._record_reconciled_fills()
 
             # Log position values
             total_position_value = sum(
@@ -407,6 +409,15 @@ class TradingSystemOrchestrator:
             
         except Exception as e:
             logger.error(f"Error reconciling positions: {e}", exc_info=True)
+
+    def _record_reconciled_fills(self) -> None:
+        """Store broker fills for positions that appeared or disappeared."""
+        try:
+            record_broker_fills_for_reconciliation(
+                self.db_manager, self.execution_agent, self.broker_state,
+            )
+        except Exception:
+            logger.exception("Could not record broker fills from reconciliation")
     
     def _run_iteration(self) -> None:
         """Run a single iteration of the trading loop."""
