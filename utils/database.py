@@ -387,6 +387,19 @@ class DatabaseManager:
             logger.exception(f"Failed to log trade: {e}")
             raise
     
+    def executed_order_ids(self, order_ids: List[str]) -> set:
+        """Order ids that already have a positive fill in trade history."""
+        wanted = [order_id for order_id in order_ids if order_id]
+        if not wanted:
+            return set()
+        with self.session() as session:
+            rows = session.query(TradeHistory.order_id).filter(
+                TradeHistory.order_id.in_(wanted),
+                TradeHistory.executed == True,  # noqa: E712
+                TradeHistory.fill_price.isnot(None),
+            ).all()
+            return {row[0] for row in rows}
+
     def reconcile_order_fills(self, execution_agent) -> None:
         terminal = {"filled", "canceled", "expired", "rejected", "replaced"}
         with self.session() as session:

@@ -356,6 +356,7 @@ def test_orchestrator_reconcile_stores_the_broker_book(mock_config, tmp_path, mo
                 qty="4", filled_qty="0", stop_price="90",
             ),
         ]
+        agent.get_closed_orders.return_value = []
         agent.get_account.return_value = SimpleNamespace(equity="100000")
         from core.orchestrator import TradingSystemOrchestrator
 

@@ -475,6 +475,20 @@ class ExecutionAgent(BaseAgent):
         orders = self.client.get_orders(filter=request)
         return list(orders or [])
 
+    def get_closed_orders(self, symbol: str) -> list:
+        """Recent closed orders for one symbol, including OTO stop legs.
+
+        Raises if the broker cannot be read. Does not log account fields.
+        """
+        request = GetOrdersRequest(
+            status=QueryOrderStatus.CLOSED,
+            symbols=[symbol],
+            limit=50,
+            nested=True,
+        )
+        orders = self.client.get_orders(filter=request)
+        return list(orders or [])
+
     def cancel_managed_entries(self) -> None:
         for order in self.get_open_orders():
             order_id = getattr(order, "client_order_id", "")
